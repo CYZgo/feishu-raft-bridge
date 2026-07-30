@@ -1,6 +1,6 @@
 {
   "name": "feishu-raft-bridge",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "license": "MIT",
   "description": "Feishu topic thread to Raft channel bridge",

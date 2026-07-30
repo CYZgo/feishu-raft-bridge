@@ -1,5 +1,6 @@
 import type { ChannelClient } from "../lark/channel.js";
 import type { CardRenderer } from "../lark/card.js";
+import type { ThreadHistoryMessage } from "../lark/history.js";
 import { parseMessage, sessionKeyOf } from "../lark/message.js";
 import type { LarkMessageEvent } from "../lark/transport.js";
 import type { RaftClient, RaftInboxMessage } from "../raft/client.js";
@@ -15,6 +16,10 @@ const MAX_RESPONSE_TEXT = 16_000;
 
 interface FeishuSource {
   events(): AsyncIterable<LarkMessageEvent>;
+  listThreadMessagesBefore(
+    threadOrRootId: string,
+    beforeMessageId: string,
+  ): Promise<ThreadHistoryMessage[]>;
 }
 
 interface RaftTransport {
@@ -38,11 +43,29 @@ function sanitizeUserText(text: string): string {
   return text.replace(/@/g, "＠").trim();
 }
 
+function formatHistoryMessage(message: ThreadHistoryMessage, index: number): string {
+  const sender = sanitizeUserText(message.senderName) || "未知发送者";
+  const text = sanitizeUserText(message.text) || "[空消息]";
+  const [firstLine, ...rest] = text.split("\n");
+  return [`${index + 1}. ${sender}：${firstLine}`, ...rest.map((line) => `   ${line}`)].join("\n");
+}
+
 export function buildRaftMessage(
   message: PendingFeishuMessage,
   targetAgent: string,
+  history: ThreadHistoryMessage[] = [],
 ): string {
-  return [targetAgent, "", sanitizeUserText(message.text)].join("\n");
+  if (history.length === 0) return [targetAgent, "", sanitizeUserText(message.text)].join("\n");
+  return [
+    targetAgent,
+    "",
+    "以下是该飞书话题在本次 @机器人之前的全部消息，已按时间顺序排列：",
+    "",
+    ...history.map(formatHistoryMessage),
+    "",
+    "当前请求：",
+    sanitizeUserText(message.text),
+  ].join("\n");
 }
 
 function appendResponse(existing: string, next: string): string {
@@ -95,6 +118,7 @@ export class BridgeHandler {
     const pending: PendingFeishuMessage = {
       messageId: parsed.messageId,
       rootId: parsed.threadId,
+      threadId: event.thread_id,
       chatId: parsed.chatId,
       senderOpenId: parsed.senderOpenId,
       text: parsed.text,
@@ -218,11 +242,17 @@ export class BridgeHandler {
     }
 
     try {
-      if (pending.isTopLevel) {
+      if (pending.isTopLevel || !existing) {
         if (existing) return;
+        const history = pending.isTopLevel
+          ? []
+          : await this.deps.client.listThreadMessagesBefore(
+              pending.threadId ?? pending.rootId,
+              pending.messageId,
+            );
         const sent = await this.deps.raft.send(
           this.deps.raftChannel,
-          buildRaftMessage(pending, this.deps.targetAgent),
+          buildRaftMessage(pending, this.deps.targetAgent, history),
         );
         const now = Date.now();
         const mapping: BridgeMapping = {
@@ -246,7 +276,6 @@ export class BridgeHandler {
         return;
       }
 
-      if (!existing) throw new Error(`missing root mapping ${pending.rootId}`);
       await this.deps.raft.send(
         existing.raftThreadTarget,
         buildRaftMessage(pending, this.deps.targetAgent),

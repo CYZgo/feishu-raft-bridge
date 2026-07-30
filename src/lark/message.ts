@@ -65,12 +65,12 @@ function extractPostText(value: unknown): string {
 }
 
 /** Parse event.content (a JSON string) and extract plain text (text / post). */
-function extractText(event: LarkMessageEvent): string {
+export function extractMessageTextContent(content: string): string {
   let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(event.content) as Record<string, unknown>;
+    parsed = JSON.parse(content) as Record<string, unknown>;
   } catch {
-    return stripAtPlaceholders(event.content);
+    return stripAtPlaceholders(content);
   }
 
   let raw = "";
@@ -95,7 +95,7 @@ export function parseMessage(event: LarkMessageEvent): ParsedMessage {
     chatId: event.chat_id,
     messageId: event.message_id,
     senderOpenId: event.sender_id,
-    text: extractText(event),
+    text: extractMessageTextContent(event.content),
     raw: event,
   };
 }

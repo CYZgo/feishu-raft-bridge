@@ -16,7 +16,7 @@ export interface LarkMessageEvent {
   /** 'p2p' | 'group' | 'topic_group' etc. */
   chat_type: string;
   thread_id?: string;
-  /** Root message id of the topic thread (the first @ that opened it). */
+  /** Root message id of the topic thread, whether or not that root mentioned the bot. */
   root_id?: string;
   /** open_id of the sender */
   sender_id: string;

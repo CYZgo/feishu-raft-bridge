@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LarkMessageEvent } from "../lark/transport.js";
+import type { ThreadHistoryMessage } from "../lark/history.js";
 import type { RaftInboxMessage } from "../raft/client.js";
 import { StateStore } from "../state/store.js";
 import { BridgeHandler } from "./handler.js";
@@ -16,6 +17,8 @@ let sent: Array<{ target: string; body: string }>;
 let cardStarts: Array<{ replyToMessageId: string; replyInThread: boolean }>;
 let patches: Array<{ messageId: string; content: { status: string; text?: string } }>;
 let failNextCardStart: boolean;
+let historyMessages: ThreadHistoryMessage[];
+let historyRequests: Array<{ threadOrRootId: string; beforeMessageId: string }>;
 let handler: BridgeHandler;
 
 beforeEach(async () => {
@@ -25,6 +28,8 @@ beforeEach(async () => {
   cardStarts = [];
   patches = [];
   failNextCardStart = false;
+  historyMessages = [];
+  historyRequests = [];
   const raft = {
     send: vi.fn(async (target: string, body: string) => {
       sent.push({ target, body });
@@ -32,6 +37,13 @@ beforeEach(async () => {
     }),
     async *events(): AsyncIterable<RaftInboxMessage> {},
     lookupSeq: vi.fn(async () => 99),
+  };
+  const client = {
+    async *events(): AsyncIterable<LarkMessageEvent> {},
+    listThreadMessagesBefore: vi.fn(async (threadOrRootId: string, beforeMessageId: string) => {
+      historyRequests.push({ threadOrRootId, beforeMessageId });
+      return historyMessages;
+    }),
   };
   const cardRenderer = {
     start: vi.fn(async (replyToMessageId: string, opts: { replyInThread: boolean }) => {
@@ -47,7 +59,7 @@ beforeEach(async () => {
     }),
   };
   handler = new BridgeHandler({
-    client: { async *events(): AsyncIterable<LarkMessageEvent> {} },
+    client,
     raft,
     cardRenderer: cardRenderer as never,
     stateStore: store,
@@ -128,6 +140,59 @@ describe("BridgeHandler", () => {
       status: "running",
     });
     expect(store.isFeishuProcessed("om_reply")).toBe(true);
+    expect(historyRequests).toHaveLength(0);
+  });
+
+  it("opens an unmapped Feishu topic with every message before the first mention", async () => {
+    historyMessages = [
+      {
+        messageId: "om_plain_root",
+        senderName: "Alice",
+        messageType: "text",
+        text: "先讨论 @预算",
+      },
+      {
+        messageId: "om_discussion",
+        senderName: "Bob",
+        messageType: "text",
+        text: "补充第二行\n还有细节",
+      },
+    ];
+    await handler.handleFeishuEvent(
+      event({
+        message_id: "om_first_mention",
+        root_id: "om_plain_root",
+        thread_id: "omt_existing_topic",
+        content: JSON.stringify({ text: "@_user_1 请结合前文处理" }),
+      }),
+    );
+
+    expect(historyRequests).toEqual([
+      { threadOrRootId: "omt_existing_topic", beforeMessageId: "om_first_mention" },
+    ]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.target).toBe(RAFT_CHANNEL);
+    expect(sent[0]?.body).toBe(
+      [
+        TARGET_AGENT,
+        "",
+        "以下是该飞书话题在本次 @机器人之前的全部消息，已按时间顺序排列：",
+        "",
+        "1. Alice：先讨论 ＠预算",
+        "2. Bob：补充第二行",
+        "   还有细节",
+        "",
+        "当前请求：",
+        "请结合前文处理",
+      ].join("\n"),
+    );
+    expect(store.getMappingByFeishuRoot("om_plain_root")).toMatchObject({
+      feishuMessageId: "om_first_mention",
+      feishuCardMessageId: "om_card_1",
+      raftRootMessageId: ROOT_RAFT_ID,
+      raftThreadTarget: "#bridge-tasks:12345678",
+      status: "posted",
+    });
   });
 
   it("routes replies after a supplement to its new card without copying the previous answer", async () => {

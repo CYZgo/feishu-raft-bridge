@@ -23,6 +23,7 @@ export interface BridgeMapping {
 export interface PendingFeishuMessage {
   messageId: string;
   rootId: string;
+  threadId?: string;
   chatId: string;
   senderOpenId: string;
   text: string;

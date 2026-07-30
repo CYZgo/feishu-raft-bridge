@@ -15,6 +15,11 @@ import { createLarkChannel } from "@larksuiteoapi/node-sdk";
 import type { LarkMessageEvent } from "./transport.js";
 import { AsyncQueue } from "./transport.js";
 import type { OutboundCardClient } from "./card.js";
+import {
+  fetchThreadMessagesBefore,
+  type ThreadHistoryMessage,
+  type ThreadMessageApi,
+} from "./history.js";
 
 // ---------------------------------------------------------------------------
 // Minimal structural slice of the SDK surface we touch.
@@ -184,6 +189,19 @@ export class ChannelClient {
 
   isConnected(): boolean {
     return this.connected;
+  }
+
+  async listThreadMessagesBefore(
+    threadOrRootId: string,
+    beforeMessageId: string,
+  ): Promise<ThreadHistoryMessage[]> {
+    await this.connect();
+    if (!this.channel) throw new Error("[channel] cannot read thread history while disconnected");
+    return fetchThreadMessagesBefore(
+      this.channel.rawClient.im.v1.message as unknown as ThreadMessageApi,
+      threadOrRootId,
+      beforeMessageId,
+    );
   }
 
   /** Async iterator over inbound @-mention events. Connects on first call. */

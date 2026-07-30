@@ -1,0 +1,132 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  fetchThreadMessagesBefore,
+  renderHistoricalMessage,
+  type ThreadMessageApi,
+} from "./history.js";
+
+describe("fetchThreadMessagesBefore", () => {
+  it("paginates the whole thread and stops immediately before the current mention", async () => {
+    const get = vi.fn();
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          has_more: true,
+          page_token: "next",
+          items: [
+            {
+              message_id: "om_root",
+              thread_id: "omt_topic",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Alice" },
+              body: { content: JSON.stringify({ text: "根消息" }) },
+            },
+            {
+              message_id: "om_card",
+              thread_id: "omt_topic",
+              msg_type: "interactive",
+              sender: { sender_type: "app", name: "Helper" },
+              body: {
+                content: JSON.stringify({
+                  header: { title: { tag: "plain_text", content: "阶段状态" } },
+                  body: { elements: [{ tag: "markdown", content: "处理中" }] },
+                }),
+              },
+            },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          has_more: false,
+          items: [
+            {
+              message_id: "om_current",
+              thread_id: "omt_topic",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Bob" },
+              body: { content: JSON.stringify({ text: "@机器人 开始处理" }) },
+            },
+            {
+              message_id: "om_after",
+              thread_id: "omt_topic",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Carol" },
+              body: { content: JSON.stringify({ text: "后续消息" }) },
+            },
+          ],
+        },
+      });
+    const api = { get, list } as unknown as ThreadMessageApi;
+
+    await expect(
+      fetchThreadMessagesBefore(api, "omt_topic", "om_current", { attempts: 1 }),
+    ).resolves.toEqual([
+      {
+        messageId: "om_root",
+        senderName: "Alice",
+        messageType: "text",
+        text: "根消息",
+      },
+      {
+        messageId: "om_card",
+        senderName: "Helper",
+        messageType: "interactive",
+        text: "[卡片消息] 阶段状态 / 处理中",
+      },
+    ]);
+    expect(get).not.toHaveBeenCalled();
+    expect(list).toHaveBeenNthCalledWith(1, {
+      params: {
+        container_id_type: "thread",
+        container_id: "omt_topic",
+        sort_type: "ByCreateTimeAsc",
+        page_size: 50,
+      },
+    });
+    expect(list.mock.calls[1]?.[0].params.page_token).toBe("next");
+  });
+
+  it("resolves an old pending message's root id to its thread id", async () => {
+    const get = vi.fn(async () => ({
+      code: 0,
+      data: { items: [{ message_id: "om_root", thread_id: "omt_topic" }] },
+    }));
+    const list = vi.fn(async (_payload: Parameters<ThreadMessageApi["list"]>[0]) => ({
+      code: 0,
+      data: {
+        has_more: false,
+        items: [
+          {
+            message_id: "om_root",
+            msg_type: "text",
+            sender: { id: "ou_private", sender_type: "user" },
+            body: { content: JSON.stringify({ text: "根消息" }) },
+          },
+          { message_id: "om_current", msg_type: "text", body: { content: "{}" } },
+        ],
+      },
+    }));
+    const api = { get, list } as unknown as ThreadMessageApi;
+
+    const messages = await fetchThreadMessagesBefore(api, "om_root", "om_current", {
+      attempts: 1,
+    });
+    expect(get).toHaveBeenCalledWith({ path: { message_id: "om_root" } });
+    expect(list.mock.calls[0]?.[0].params.container_id).toBe("omt_topic");
+    expect(messages[0]?.senderName).toBe("群成员 1");
+  });
+});
+
+describe("renderHistoricalMessage", () => {
+  it("keeps non-text messages in the history as readable placeholders", () => {
+    expect(renderHistoricalMessage("file", JSON.stringify({ file_name: "方案.pdf" }))).toBe(
+      "[文件：方案.pdf]",
+    );
+    expect(renderHistoricalMessage("image", JSON.stringify({ image_key: "img" }))).toBe("[图片]");
+    expect(renderHistoricalMessage("text", "{}", true)).toBe("[已删除消息]");
+  });
+});
