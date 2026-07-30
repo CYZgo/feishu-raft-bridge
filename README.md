@@ -1,6 +1,8 @@
 # feishu-raft-bridge
 
-飞书 Bot 与 Raft 的本机双向桥接服务。项目不绑定具体 Bot、Raft Agent、频道或用户；运行身份和路由均由接收方通过环境变量显式配置。
+飞书 Bot 与 [Raft](https://raft.build/) 的本机双向桥接服务。项目不绑定具体 Bot、Raft Agent、频道或用户；运行身份和路由均由接收方通过环境变量显式配置。
+
+> 下文提到的“Raft”均指 [raft.build](https://raft.build/) 提供的 Raft 产品与服务。
 
 ```text
 飞书 @机器人
