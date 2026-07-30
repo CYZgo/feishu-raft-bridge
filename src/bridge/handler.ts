@@ -205,14 +205,15 @@ export class BridgeHandler {
   private async forwardFeishuOnce(pending: PendingFeishuMessage): Promise<void> {
     if (this.deps.stateStore.isFeishuProcessed(pending.messageId)) return;
     const existing = this.deps.stateStore.getMappingByFeishuRoot(pending.rootId);
-    let cardMessageId = pending.cardMessageId ?? existing?.feishuCardMessageId;
-    if (!cardMessageId && pending.isTopLevel) {
+    let cardMessageId = pending.cardMessageId;
+    if (!cardMessageId) {
       try {
         cardMessageId = await this.deps.cardRenderer.start(pending.messageId, { replyInThread: true });
         await this.deps.stateStore.setPendingFeishuCard(pending.messageId, cardMessageId);
         pending.cardMessageId = cardMessageId;
       } catch (error) {
         console.error(`[handler] failed to create Feishu card for ${pending.messageId}:`, error);
+        throw error;
       }
     }
 
@@ -253,17 +254,19 @@ export class BridgeHandler {
       const updated: BridgeMapping = {
         ...existing,
         feishuMessageId: pending.messageId,
+        feishuCardMessageId: cardMessageId,
         feishuSenderOpenId: pending.senderOpenId,
         status: "running",
+        responseText: "",
         lastActiveAt: Date.now(),
         lastError: undefined,
       };
       await this.deps.stateStore.completeFeishu(pending.messageId, updated);
-      if (existing.feishuCardMessageId) {
-        const note = existing.responseText
-          ? `${existing.responseText}\n\n_已收到新的飞书补充，等待后续回复..._`
-          : "已收到新的飞书补充，等待处理结果...";
-        await this.safePatch(existing.feishuCardMessageId, { status: "working", text: note });
+      if (cardMessageId) {
+        await this.safePatch(cardMessageId, {
+          status: "working",
+          text: "已收到新的飞书补充，等待处理结果...",
+        });
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

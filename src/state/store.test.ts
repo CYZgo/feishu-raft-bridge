@@ -76,6 +76,38 @@ describe("StateStore", () => {
     });
   });
 
+  it("persists the latest follow-up card as the active turn", async () => {
+    const store = await StateStore.load(snapshotPath, journalPath, { compactEvery: 100 });
+    await store.beginFeishu(feishu());
+    await store.completeFeishu("om_root", mapping());
+    const followUp: PendingFeishuMessage = {
+      ...feishu(),
+      messageId: "om_reply",
+      isTopLevel: false,
+      receivedAt: 200,
+      cardMessageId: "om_card_2",
+    };
+    await store.beginFeishu(followUp);
+    await store.completeFeishu("om_reply", {
+      ...mapping(),
+      feishuMessageId: "om_reply",
+      feishuCardMessageId: "om_card_2",
+      status: "running",
+      responseText: "",
+      lastActiveAt: 200,
+    });
+    await store.close();
+
+    const loaded = await StateStore.load(snapshotPath, journalPath);
+    expect(loaded.getMappingByFeishuRoot("om_root")).toMatchObject({
+      feishuMessageId: "om_reply",
+      feishuCardMessageId: "om_card_2",
+      responseText: "",
+      status: "running",
+    });
+    expect(loaded.isFeishuProcessed("om_reply")).toBe(true);
+  });
+
   it("retains failed Feishu work for retry", async () => {
     const store = await StateStore.load(snapshotPath, journalPath);
     await store.beginFeishu(feishu());

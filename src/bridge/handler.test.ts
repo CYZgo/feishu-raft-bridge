@@ -13,14 +13,18 @@ const TARGET_AGENT = "@worker-agent";
 
 let store: StateStore;
 let sent: Array<{ target: string; body: string }>;
+let cardStarts: Array<{ replyToMessageId: string; replyInThread: boolean }>;
 let patches: Array<{ messageId: string; content: { status: string; text?: string } }>;
+let failNextCardStart: boolean;
 let handler: BridgeHandler;
 
 beforeEach(async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "frb-handler-"));
   store = await StateStore.load(path.join(dir, "snapshot.json"), path.join(dir, "events.ndjson"));
   sent = [];
+  cardStarts = [];
   patches = [];
+  failNextCardStart = false;
   const raft = {
     send: vi.fn(async (target: string, body: string) => {
       sent.push({ target, body });
@@ -30,7 +34,14 @@ beforeEach(async () => {
     lookupSeq: vi.fn(async () => 99),
   };
   const cardRenderer = {
-    start: vi.fn(async () => "om_card"),
+    start: vi.fn(async (replyToMessageId: string, opts: { replyInThread: boolean }) => {
+      if (failNextCardStart) {
+        failNextCardStart = false;
+        throw new Error("temporary card failure");
+      }
+      cardStarts.push({ replyToMessageId, replyInThread: opts.replyInThread });
+      return `om_card_${cardStarts.length}`;
+    }),
     patch: vi.fn(async (messageId: string, content: { status: string; text?: string }) => {
       patches.push({ messageId, content });
     }),
@@ -68,11 +79,24 @@ describe("BridgeHandler", () => {
     expect(store.getMappingByFeishuRoot("om_root")).toMatchObject({
       raftRootMessageId: ROOT_RAFT_ID,
       raftThreadTarget: "#bridge-tasks:12345678",
-      feishuCardMessageId: "om_card",
+      feishuCardMessageId: "om_card_1",
       targetAgent: TARGET_AGENT,
       status: "posted",
     });
+    expect(cardStarts).toEqual([{ replyToMessageId: "om_root", replyInThread: true }]);
     expect(patches.at(-1)?.content.status).toBe("working");
+  });
+
+  it("does not forward a turn until its reply card has been created", async () => {
+    failNextCardStart = true;
+    await expect(handler.handleFeishuEvent(event())).rejects.toThrow("temporary card failure");
+    expect(sent).toHaveLength(0);
+    expect(store.pendingFeishuMessages()).toHaveLength(1);
+
+    await handler.handleFeishuEvent(event());
+    expect(sent).toHaveLength(1);
+    expect(cardStarts).toEqual([{ replyToMessageId: "om_root", replyInThread: true }]);
+    expect(store.isFeishuProcessed("om_root")).toBe(true);
   });
 
   it("routes supplements to the mapped Raft thread and deduplicates Feishu events", async () => {
@@ -89,7 +113,64 @@ describe("BridgeHandler", () => {
     expect(sent).toHaveLength(2);
     expect(sent[1]?.target).toBe("#bridge-tasks:12345678");
     expect(sent[1]?.body).toBe(`${TARGET_AGENT}\n\n补充条件`);
+    expect(cardStarts).toEqual([
+      { replyToMessageId: "om_root", replyInThread: true },
+      { replyToMessageId: "om_reply", replyInThread: true },
+    ]);
+    expect(patches.at(-1)).toMatchObject({
+      messageId: "om_card_2",
+      content: { status: "working", text: "已收到新的飞书补充，等待处理结果..." },
+    });
+    expect(store.getMappingByFeishuRoot("om_root")).toMatchObject({
+      feishuMessageId: "om_reply",
+      feishuCardMessageId: "om_card_2",
+      responseText: "",
+      status: "running",
+    });
     expect(store.isFeishuProcessed("om_reply")).toBe(true);
+  });
+
+  it("routes replies after a supplement to its new card without copying the previous answer", async () => {
+    await handler.handleFeishuEvent(event());
+    await handler.handleRaftMessage({
+      target: "#bridge-tasks:12345678",
+      messageId: "raft_first_reply",
+      time: "2026-07-29 20:00:00",
+      type: "agent",
+      sender: "worker-agent",
+      body: "第一次回答",
+    });
+    await handler.handleFeishuEvent(
+      event({
+        message_id: "om_reply",
+        root_id: "om_root",
+        thread_id: "omt_topic",
+        content: JSON.stringify({ text: "继续追问" }),
+      }),
+    );
+    await handler.handleRaftMessage({
+      target: "#bridge-tasks:12345678",
+      messageId: "raft_second_reply",
+      time: "2026-07-29 20:01:00",
+      type: "agent",
+      sender: "worker-agent",
+      body: "第二次回答",
+    });
+
+    expect(patches).toContainEqual({
+      messageId: "om_card_1",
+      content: { status: "reply", text: "第一次回答" },
+    });
+    expect(patches.at(-1)).toEqual({
+      messageId: "om_card_2",
+      content: { status: "reply", text: "第二次回答" },
+    });
+    expect(store.getMappingByFeishuRoot("om_root")).toMatchObject({
+      feishuMessageId: "om_reply",
+      feishuCardMessageId: "om_card_2",
+      responseText: "第二次回答",
+      status: "replied",
+    });
   });
 
   it("forwards only the configured worker reply and stores its seq", async () => {
@@ -103,7 +184,7 @@ describe("BridgeHandler", () => {
       body: "DAU 是 100",
     });
     expect(patches.at(-1)).toMatchObject({
-      messageId: "om_card",
+      messageId: "om_card_1",
       content: { status: "reply", text: "DAU 是 100" },
     });
     expect(store.getMappingByFeishuRoot("om_root")).toMatchObject({
