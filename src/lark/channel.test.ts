@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { channelMsgToLarkEvent, resolveStaleMs, shouldRebuildChannel } from "./channel.js";
+import { parseMessage } from "./message.js";
 
 describe("channelMsgToLarkEvent", () => {
   it("keeps real topic roots when an omt thread id is present", () => {
@@ -38,6 +39,51 @@ describe("channelMsgToLarkEvent", () => {
       root_id: undefined,
       quoted_message_id: "om_quoted",
     });
+  });
+
+  it("reads the SDK direct raw event shape and strips post Bot mentions", () => {
+    const event = channelMsgToLarkEvent({
+      messageId: "om_post",
+      chatId: "oc_chat",
+      senderId: "ou_user",
+      mentionedBot: true,
+      resources: [{ type: "image", fileKey: "img-1" }],
+      raw: {
+        message: {
+          message_id: "om_post",
+          chat_id: "oc_chat",
+          chat_type: "group",
+          message_type: "post",
+          content: JSON.stringify({
+            content: [[
+              { tag: "img", image_key: "img-1" },
+              { tag: "at", user_id: "@_user_1", user_name: "cyz-raft-shadow" },
+              { tag: "text", text: " 回答下" },
+            ]],
+          }),
+        },
+        sender: { sender_id: { open_id: "ou_user" }, sender_type: "user" },
+      },
+    } as never);
+
+    expect(event).not.toBeNull();
+    expect(parseMessage(event!).text).toBe("回答下");
+    expect(parseMessage(event!).resources).toEqual([{ type: "image", fileKey: "img-1" }]);
+  });
+
+  it("cleans normalized image markup and the Bot mention when raw content is absent", () => {
+    const event = channelMsgToLarkEvent({
+      messageId: "om_fallback",
+      chatId: "oc_chat",
+      chatType: "group",
+      senderId: "ou_user",
+      content: "![image](img-1)\n@cyz-raft-shadow 回答下",
+      mentionedBot: true,
+      resources: [{ type: "image", fileKey: "img-1" }],
+    } as never, "cyz-raft-shadow");
+
+    expect(parseMessage(event!).text).toBe("回答下");
+    expect(parseMessage(event!).resources).toEqual([{ type: "image", fileKey: "img-1" }]);
   });
 });
 

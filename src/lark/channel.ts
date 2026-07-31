@@ -80,23 +80,40 @@ function stripAtMarkup(s: string): string {
   return s.replace(/<at\b[^>]*>.*?<\/at>/gi, "").replace(/<at\b[^>]*\/>/gi, "").trim();
 }
 
+function stripNormalizedArtifacts(s: string, botName?: string): string {
+  let value = stripAtMarkup(s)
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/<file\b[^>]*\/?\s*>/gi, "");
+  if (botName) {
+    const escaped = botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    value = value.replace(new RegExp(`@${escaped}\\s*`, "g"), "");
+  }
+  return value.trim();
+}
+
 /**
  * Reconstruct a LarkMessageEvent from the SDK's raw event body, preserving the
  * raw `content` JSON + `root_id` (critical: parseMessage derives the session key
  * from root_id, so an in-thread reply must resolve to the same key as the @ that
  * opened the topic). Falls back to the SDK's normalized fields when raw is absent.
  */
-export function channelMsgToLarkEvent(msg: ChannelNormalizedMessage): LarkMessageEvent | null {
+export function channelMsgToLarkEvent(
+  msg: ChannelNormalizedMessage,
+  botName?: string,
+): LarkMessageEvent | null {
   const raw = msg.raw as
     | {
         event?: {
           message?: Record<string, unknown>;
           sender?: { sender_id?: { open_id?: string }; sender_type?: string };
         };
+        message?: Record<string, unknown>;
+        sender?: { sender_id?: { open_id?: string }; sender_type?: string };
       }
     | undefined;
-  const m = raw?.event?.message;
-  const senderOpenId = raw?.event?.sender?.sender_id?.open_id ?? msg.senderId;
+  const envelope = raw?.event ?? raw;
+  const m = envelope?.message;
+  const senderOpenId = envelope?.sender?.sender_id?.open_id ?? msg.senderId;
 
   const message_id = (m?.["message_id"] as string) ?? msg.messageId;
   const chat_id = (m?.["chat_id"] as string) ?? msg.chatId;
@@ -109,7 +126,9 @@ export function channelMsgToLarkEvent(msg: ChannelNormalizedMessage): LarkMessag
   const quoted_message_id = !thread_id ? rawRootId : undefined;
 
   const rawContent = typeof m?.["content"] === "string" ? (m["content"] as string) : undefined;
-  const content = rawContent ?? JSON.stringify({ text: stripAtMarkup(msg.content ?? "") });
+  const content = rawContent ?? JSON.stringify({
+    text: stripNormalizedArtifacts(msg.content ?? "", msg.mentionedBot ? botName : undefined),
+  });
 
   return {
     message_id,
@@ -120,7 +139,7 @@ export function channelMsgToLarkEvent(msg: ChannelNormalizedMessage): LarkMessag
     quoted_message_id,
     sender_id: senderOpenId,
     sender_name: msg.senderName,
-    sender_type: raw?.event?.sender?.sender_type,
+    sender_type: envelope?.sender?.sender_type,
     message_type: (m?.["message_type"] as string) ?? msg.rawContentType ?? "text",
     mentioned_bot: msg.mentionedBot ?? false,
     resources: msg.resources ?? [],
@@ -274,7 +293,7 @@ export class ChannelClient {
     channel.on("message", (msg) => {
       if (this.closed) return;
       this.lastInboundAt = Date.now(); // inbound arrived → reset watchdog high-water mark
-      const ev = channelMsgToLarkEvent(msg);
+      const ev = channelMsgToLarkEvent(msg, channel.botIdentity?.name);
       if (!ev) {
         log(`dropped unmappable message ${String(msg.messageId ?? "?")}`);
         return;

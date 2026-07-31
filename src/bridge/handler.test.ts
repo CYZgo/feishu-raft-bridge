@@ -459,8 +459,28 @@ describe("BridgeHandler", () => {
     ]);
     expect(uploads.map((upload) => upload.target)).toEqual([RAFT_CHANNEL, RAFT_CHANNEL]);
     expect(sent[0]?.attachmentIds).toEqual(["attachment-1", "attachment-2"]);
-    expect(sent[0]?.body).toContain("历史消息 Bob的文件");
-    expect(sent[0]?.body).toContain("当前消息的图片");
+    expect(sent[0]?.body).not.toContain("附件：");
+    expect(sent[0]?.body).not.toContain("已附加");
+  });
+
+  it("forwards post text and its image without generated attachment prose", async () => {
+    await handler.handleFeishuEvent(event({
+      message_type: "post",
+      content: JSON.stringify({
+        content: [[
+          { tag: "img", image_key: "image-1" },
+          { tag: "at", user_id: "@_user_1", user_name: "cyz-raft-shadow" },
+          { tag: "text", text: " 回答下" },
+        ]],
+      }),
+      resources: [{ type: "image", fileKey: "image-1" }],
+    }));
+
+    expect(sent[0]).toEqual({
+      target: RAFT_CHANNEL,
+      body: `${TARGET_AGENT}\n\n回答下`,
+      attachmentIds: ["attachment-1"],
+    });
   });
 
   it("keeps the message flowing when one resource cannot be downloaded", async () => {

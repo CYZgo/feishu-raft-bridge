@@ -479,7 +479,6 @@ export class BridgeHandler {
             downloaded.mimeType,
           );
           attachmentIds.push(uploaded.attachmentId);
-          notes.push(`${source.label}的${resource.type === "image" ? "图片" : "文件"} ${downloaded.fileName}（已附加）`);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           const name = resource.fileName ? ` ${sanitizeUserText(resource.fileName)}` : "";
