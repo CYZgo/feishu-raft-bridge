@@ -14,8 +14,10 @@ interface RawThreadMessage {
   thread_id?: string;
   root_id?: string;
   parent_id?: string;
+  upper_message_id?: string;
   msg_type?: string;
   deleted?: boolean;
+  create_time?: string;
   sender?: {
     id?: string;
     sender_type?: string;
@@ -64,6 +66,8 @@ const TYPE_LABELS: Record<string, string> = {
   sticker: "表情消息",
   system: "系统消息",
 };
+
+const MAX_MERGE_FORWARD_ITEMS = 50;
 
 function parseContent(content: string): Record<string, unknown> | undefined {
   try {
@@ -115,10 +119,17 @@ function ensureSuccess(response: MessageResponse, operation: string): void {
   throw new Error(`Feishu ${operation} failed (${response.code}): ${response.msg ?? "unknown error"}`);
 }
 
-async function getMessage(api: ThreadMessageApi, messageId: string): Promise<RawThreadMessage | undefined> {
+async function getMessageItems(
+  api: ThreadMessageApi,
+  messageId: string,
+): Promise<RawThreadMessage[]> {
   const response = await api.get({ path: { message_id: messageId } });
   ensureSuccess(response, `message.get ${messageId}`);
-  return response.data?.items?.[0];
+  return response.data?.items ?? [];
+}
+
+async function getMessage(api: ThreadMessageApi, messageId: string): Promise<RawThreadMessage | undefined> {
+  return (await getMessageItems(api, messageId))[0];
 }
 
 async function resolveThreadId(
@@ -191,6 +202,95 @@ function senderLabel(
   return alias;
 }
 
+function dedupeResources(resources: readonly LarkMessageResource[]): LarkMessageResource[] {
+  return [
+    ...new Map(resources.map((resource) => [`${resource.type}:${resource.fileKey}`, resource])).values(),
+  ];
+}
+
+async function expandMergeForward(
+  api: ThreadMessageApi,
+  containerMessageId: string,
+  aliases: Map<string, string>,
+  counters: Map<string, number>,
+): Promise<{ text: string; resources: LarkMessageResource[] }> {
+  const allItems = await getMessageItems(api, containerMessageId);
+  const items = allItems.slice(0, MAX_MERGE_FORWARD_ITEMS);
+  const children = new Map<string, RawThreadMessage[]>();
+  for (const item of items) {
+    if (item.message_id === containerMessageId && !item.upper_message_id) continue;
+    const parentId = item.upper_message_id ?? containerMessageId;
+    const siblings = children.get(parentId) ?? [];
+    siblings.push(item);
+    children.set(parentId, siblings);
+  }
+  for (const siblings of children.values()) {
+    siblings.sort(
+      (a, b) => Number(a.create_time ?? 0) - Number(b.create_time ?? 0),
+    );
+  }
+
+  const lines: string[] = [];
+  const resources: LarkMessageResource[] = [];
+  const visited = new Set<string>();
+  const renderChildren = (parentId: string, depth: number): void => {
+    for (const item of children.get(parentId) ?? []) {
+      const itemId = item.message_id ?? `unknown-${visited.size}`;
+      if (visited.has(itemId)) continue;
+      visited.add(itemId);
+      const sender = senderLabel(item, aliases, counters);
+      const indent = "  ".repeat(depth);
+      const messageType = item.msg_type ?? "unknown";
+      if (messageType === "merge_forward") {
+        lines.push(`${indent}- ${sender}：[合并转发]`);
+      } else {
+        const text = renderHistoricalMessage(
+          messageType,
+          item.body?.content ?? "",
+          item.deleted,
+        );
+        const [firstLine, ...rest] = text.split("\n");
+        lines.push(`${indent}- ${sender}：${firstLine ?? "[空消息]"}`);
+        lines.push(...rest.map((line) => `${indent}  ${line}`));
+        resources.push(...extractMessageResources(messageType, item.body?.content ?? ""));
+      }
+      renderChildren(itemId, depth + 1);
+    }
+  };
+  renderChildren(containerMessageId, 0);
+
+  if (lines.length === 0) return { text: "[合并转发消息]", resources: [] };
+  if (allItems.length > MAX_MERGE_FORWARD_ITEMS) lines.push("...（其余消息已截断）");
+  return {
+    text: ["[合并转发]", ...lines].join("\n"),
+    resources: dedupeResources(resources),
+  };
+}
+
+async function toThreadHistoryMessage(
+  api: ThreadMessageApi,
+  item: RawThreadMessage,
+  aliases: Map<string, string>,
+  counters: Map<string, number>,
+): Promise<ThreadHistoryMessage> {
+  const messageType = item.msg_type ?? "unknown";
+  const topLevelSender = senderLabel(item, aliases, counters);
+  const expanded =
+    messageType === "merge_forward" && item.message_id
+      ? await expandMergeForward(api, item.message_id, aliases, counters)
+      : undefined;
+  return {
+    messageId: item.message_id ?? "unknown",
+    senderName: topLevelSender,
+    messageType,
+    text:
+      expanded?.text ??
+      renderHistoricalMessage(messageType, item.body?.content ?? "", item.deleted),
+    resources:
+      expanded?.resources ?? extractMessageResources(messageType, item.body?.content ?? ""),
+  };
+}
+
 export async function fetchThreadMessagesBefore(
   api: ThreadMessageApi,
   threadOrRootId: string,
@@ -217,17 +317,11 @@ export async function fetchThreadMessagesBefore(
       }
       const aliases = new Map<string, string>();
       const counters = new Map<string, number>();
-      return before.map((item) => ({
-        messageId: item.message_id ?? "unknown",
-        senderName: senderLabel(item, aliases, counters),
-        messageType: item.msg_type ?? "unknown",
-        text: renderHistoricalMessage(
-          item.msg_type ?? "unknown",
-          item.body?.content ?? "",
-          item.deleted,
-        ),
-        resources: extractMessageResources(item.msg_type ?? "unknown", item.body?.content ?? ""),
-      }));
+      const result: ThreadHistoryMessage[] = [];
+      for (const item of before) {
+        result.push(await toThreadHistoryMessage(api, item, aliases, counters));
+      }
+      return result;
     }
     if (attempt < attempts) {
       await new Promise<void>((resolve) =>

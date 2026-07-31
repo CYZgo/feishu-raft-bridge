@@ -166,6 +166,90 @@ describe("fetchThreadMessagesBefore", () => {
       resources: [{ type: "file", fileKey: "file-1", fileName: "plan.pdf" }],
     }]);
   });
+
+  it("expands quoted merge-forward children and collects supported resources", async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce({
+        code: 0,
+        data: { items: [{ message_id: "om_current", thread_id: "omt_new" }] },
+      })
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          items: [{
+            message_id: "om_forward",
+            msg_type: "merge_forward",
+            sender: { id: "ou_forwarder", sender_type: "user" },
+            body: { content: "{}" },
+          }],
+        },
+      })
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          items: [
+            {
+              message_id: "om_forward",
+              msg_type: "merge_forward",
+              sender: { id: "ou_forwarder", sender_type: "user" },
+              body: { content: "{}" },
+            },
+            {
+              message_id: "om_child_text",
+              upper_message_id: "om_forward",
+              create_time: "1",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Alice" },
+              body: { content: JSON.stringify({ text: "第一条正文" }) },
+            },
+            {
+              message_id: "om_child_file",
+              upper_message_id: "om_child_text",
+              create_time: "2",
+              msg_type: "file",
+              sender: { sender_type: "user", sender_name: "Bob" },
+              body: { content: JSON.stringify({ file_key: "file-1", file_name: "plan.pdf" }) },
+            },
+            {
+              message_id: "om_child_video",
+              upper_message_id: "om_forward",
+              create_time: "3",
+              msg_type: "media",
+              sender: { sender_type: "user", sender_name: "Carol" },
+              body: { content: JSON.stringify({ file_key: "video-1" }) },
+            },
+          ],
+        },
+      });
+    const list = vi.fn(async () => ({
+      code: 0,
+      data: {
+        has_more: false,
+        items: [{ message_id: "om_current", msg_type: "text", body: { content: "{}" } }],
+      },
+    }));
+    const api = { get, list } as unknown as ThreadMessageApi;
+
+    const messages = await fetchThreadMessagesBefore(
+      api,
+      "om_current",
+      "om_current",
+      { attempts: 1 },
+      "om_forward",
+    );
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.text).toBe([
+      "[合并转发]",
+      "- Alice：第一条正文",
+      "  - Bob：[文件：plan.pdf]",
+      "- Carol：[视频消息]",
+    ].join("\n"));
+    expect(messages[0]?.resources).toEqual([
+      { type: "file", fileKey: "file-1", fileName: "plan.pdf" },
+    ]);
+    expect(get).toHaveBeenNthCalledWith(3, { path: { message_id: "om_forward" } });
+  });
 });
 
 describe("renderHistoricalMessage", () => {
