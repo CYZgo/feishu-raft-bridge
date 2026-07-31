@@ -1,15 +1,19 @@
-import { extractMessageTextContent } from "./message.js";
+import { extractMessageResources, extractMessageTextContent } from "./message.js";
+import type { LarkMessageResource } from "./transport.js";
 
 export interface ThreadHistoryMessage {
   messageId: string;
   senderName: string;
   messageType: string;
   text: string;
+  resources: LarkMessageResource[];
 }
 
 interface RawThreadMessage {
   message_id?: string;
   thread_id?: string;
+  root_id?: string;
+  parent_id?: string;
   msg_type?: string;
   deleted?: boolean;
   sender?: {
@@ -111,13 +115,25 @@ function ensureSuccess(response: MessageResponse, operation: string): void {
   throw new Error(`Feishu ${operation} failed (${response.code}): ${response.msg ?? "unknown error"}`);
 }
 
-async function resolveThreadId(api: ThreadMessageApi, threadOrRootId: string): Promise<string> {
-  if (threadOrRootId.startsWith("omt_")) return threadOrRootId;
-  const response = await api.get({ path: { message_id: threadOrRootId } });
-  ensureSuccess(response, `message.get ${threadOrRootId}`);
-  const threadId = response.data?.items?.find((item) => item.thread_id)?.thread_id;
-  if (!threadId) throw new Error(`Feishu root message ${threadOrRootId} has no thread_id`);
-  return threadId;
+async function getMessage(api: ThreadMessageApi, messageId: string): Promise<RawThreadMessage | undefined> {
+  const response = await api.get({ path: { message_id: messageId } });
+  ensureSuccess(response, `message.get ${messageId}`);
+  return response.data?.items?.[0];
+}
+
+async function resolveThreadId(
+  api: ThreadMessageApi,
+  threadOrRootId: string,
+  currentMessageId: string,
+): Promise<{ threadId: string; current?: RawThreadMessage }> {
+  if (threadOrRootId.startsWith("omt_")) return { threadId: threadOrRootId };
+  const first = await getMessage(api, threadOrRootId);
+  if (first?.thread_id) return { threadId: first.thread_id, current: first.message_id === currentMessageId ? first : undefined };
+  if (threadOrRootId !== currentMessageId) {
+    const current = await getMessage(api, currentMessageId);
+    if (current?.thread_id) return { threadId: current.thread_id, current };
+  }
+  throw new Error(`Feishu message ${currentMessageId} has no thread_id`);
 }
 
 async function listAllThreadMessages(
@@ -180,16 +196,28 @@ export async function fetchThreadMessagesBefore(
   threadOrRootId: string,
   beforeMessageId: string,
   opts: ThreadHistoryOptions = {},
+  quotedMessageId?: string,
 ): Promise<ThreadHistoryMessage[]> {
-  const threadId = await resolveThreadId(api, threadOrRootId);
+  const resolved = await resolveThreadId(api, threadOrRootId, beforeMessageId);
+  const threadId = resolved.threadId;
   const attempts = Math.max(1, opts.attempts ?? 3);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const messages = await listAllThreadMessages(api, threadId);
     const currentIndex = messages.findIndex((item) => item.message_id === beforeMessageId);
     if (currentIndex >= 0) {
+      const inferredQuote =
+        quotedMessageId ??
+        (resolved.current?.root_id && resolved.current.root_id === resolved.current.parent_id
+          ? resolved.current.root_id
+          : undefined);
+      const quoted = inferredQuote ? await getMessage(api, inferredQuote) : undefined;
+      const before = messages.slice(0, currentIndex);
+      if (quoted?.message_id && !before.some((item) => item.message_id === quoted.message_id)) {
+        before.unshift(quoted);
+      }
       const aliases = new Map<string, string>();
       const counters = new Map<string, number>();
-      return messages.slice(0, currentIndex).map((item) => ({
+      return before.map((item) => ({
         messageId: item.message_id ?? "unknown",
         senderName: senderLabel(item, aliases, counters),
         messageType: item.msg_type ?? "unknown",
@@ -198,6 +226,7 @@ export async function fetchThreadMessagesBefore(
           item.body?.content ?? "",
           item.deleted,
         ),
+        resources: extractMessageResources(item.msg_type ?? "unknown", item.body?.content ?? ""),
       }));
     }
     if (attempt < attempts) {

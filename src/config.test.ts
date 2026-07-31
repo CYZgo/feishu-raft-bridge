@@ -11,9 +11,12 @@ const base = {
 };
 
 describe("loadConfig", () => {
-  it("allows empty allowlists only in discovery mode", () => {
+  it("allows empty allowlists in run mode and defaults concurrency to five", () => {
     expect(loadConfig({ ...base, BRIDGE_MODE: "discover" }).mode).toBe("discover");
-    expect(() => loadConfig({ ...base, BRIDGE_MODE: "run" })).toThrow(/requires non-empty/);
+    const run = loadConfig({ ...base, BRIDGE_MODE: "run" });
+    expect(run.allowedChatIds.size).toBe(0);
+    expect(run.allowedUserOpenIds.size).toBe(0);
+    expect(run.maxConcurrentTopics).toBe(5);
   });
 
   it("parses run-mode routing and allowlists", () => {
@@ -27,6 +30,13 @@ describe("loadConfig", () => {
     expect([...config.allowedUserOpenIds]).toEqual(["ou_1"]);
     expect(config.raftChannel).toBe("#bridge-tasks");
     expect(config.raftTargetAgent).toBe("@worker-agent");
+  });
+
+  it("parses configurable topic concurrency and rejects invalid values to the default", () => {
+    expect(loadConfig({ ...base, MAX_CONCURRENT_TOPICS: "12" }).maxConcurrentTopics).toBe(12);
+    expect(loadConfig({ ...base, MAX_CONCURRENT_TOPICS: "0.5" }).maxConcurrentTopics).toBe(1);
+    expect(loadConfig({ ...base, MAX_CONCURRENT_TOPICS: "0" }).maxConcurrentTopics).toBe(5);
+    expect(loadConfig({ ...base, MAX_CONCURRENT_TOPICS: "invalid" }).maxConcurrentTopics).toBe(5);
   });
 
   it("requires explicit Raft identity and routing configuration", () => {

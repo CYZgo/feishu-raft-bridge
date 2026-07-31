@@ -5,9 +5,10 @@
 > 下文提到的“Raft”均指 [raft.build](https://raft.build/) 提供的 Raft 产品与服务。
 
 ```text
-飞书 @机器人
+飞书群消息
   -> 飞书 WebSocket 长连接
-  -> Raft External Agent 在指定私有频道发消息并 @指定处理 Agent
+  -> 首次 @机器人后映射 Raft thread，并持续静默同步该话题
+  -> 明确 @机器人时由 Raft External Agent @指定处理 Agent
   -> 处理 Agent 在 Raft thread 回复
   -> bridge 更新原飞书话题中的回复卡片
 ```
@@ -15,10 +16,13 @@
 ## 能力边界
 
 - 一个飞书 App、一个私有 Raft 频道、一个固定处理 Agent。
-- 飞书顶层消息映射为 Raft 顶层消息；同一飞书话题的补充消息映射到同一 Raft thread，但每条飞书消息都会生成独立的回复卡片。
-- 如果话题根消息没有 @机器人，话题内第一次 @会拉取其之前的全部话题消息（不区分发送人），连同当前请求创建新的 Raft 会话；后续 @继续复用该 Raft thread。
+- 默认允许 Bot 所在的所有群和群成员 @触发；群、用户白名单均为可选的收窄配置。
+- 飞书顶层 @消息映射为 Raft 顶层消息；如果引用了一条旧消息，被引用消息会作为上下文，当前 @消息作为新映射根。
+- 如果话题根消息没有 @机器人，话题内第一次 @会拉取其之前的全部话题消息（不区分发送人），连同当前请求创建新的 Raft 会话。
+- 话题映射后，普通文本、图片和文件即使不 @也会静默追加到同一个 Raft thread；静默消息不创建卡片，也不主动唤醒处理 Agent。下一次明确 @时，Agent 可以看到期间的讨论。
+- 每次明确 @都会生成独立回复卡片并唤醒处理 Agent。发送 `@机器人 /停止关注` 可停止该话题的静默同步；以后再次 @会恢复关注。
 - 只回传配置的处理 Agent 发出的消息，忽略系统消息、其他 Agent 和 bridge 自身消息。
-- 只支持文本与富文本中的文本内容；暂不转发图片和文件。
+- 支持文本、富文本文字、图片和文件；图片/文件以 Raft 附件转发，单文件上限 50MB。语音和视频暂不转发。
 - 飞书用户不是 Raft 认证用户。只读查询、总结和诊断可以处理；部署、写数据、外部发送和破坏性操作必须由 Raft 真人确认。
 
 ## 持久化
@@ -30,19 +34,19 @@
 
 Journal 先记录 `received`，外部发送成功后再记录 `posted` / `forwarded`。写操作串行化，snapshot 使用临时文件加原子 rename；定期压缩 journal，并按 TTL 和数量裁剪两侧去重 ID。
 
-保存的信息包括飞书 root/chat/message/card/sender ID、Raft root/thread、目标 Agent、状态、最后 Raft seq、回复正文，以及两侧待处理和已处理消息 ID。
+保存的信息包括飞书 root/chat/message/card/sender ID、Raft root/thread、目标 Agent、关注状态、附件上传结果、最后 Raft seq、回复正文，以及两侧待处理和已处理消息 ID。
 
 ## 前置条件
 
 - Node.js 20+
 - 已发布且具备消息收发权限的飞书自建应用
-- 飞书应用已开通 `im:message.group_msg`（获取群组中所有消息），用于首次 @时读取完整话题前文
+- 飞书应用已开通 `im:message.group_msg`（接收群内普通消息）和 `im:message:readonly`（读取话题历史并下载消息资源）
 - 同一个飞书 App 不得同时运行其他 WebSocket 长连接进程
 - Raft CLI 已安装
 - Raft 中已存在一个私有频道、一个仅用于桥接的 External Agent，以及一个实际处理请求的 Agent
 - 本机已通过 External Setup 为桥接 Agent 建立独立 Raft CLI profile
 
-## 配置与白名单发现
+## 配置
 
 安装依赖：
 
@@ -52,21 +56,21 @@ npm run typecheck
 npm test
 ```
 
-首次联调先设置：
+首次联调可以先设置：
 
 ```dotenv
 BRIDGE_MODE=discover
 ```
 
-启动后，在目标飞书群 @一次机器人。本机日志只会打印该事件的 `chat_id`、发送者 `open_id` 和 `message_id`，不会向 Raft 转发。把前两个 ID 写入 `.env`：
+启动后，在目标飞书群 @一次机器人。本机日志只会打印该事件的 `chat_id`、发送者 `open_id` 和 `message_id`，不会向 Raft 转发。确认连接正常后改为：
 
 ```dotenv
 BRIDGE_MODE=run
-ALLOWED_CHAT_IDS=oc_xxx
-ALLOWED_USER_OPEN_IDS=ou_xxx
+ALLOWED_CHAT_IDS=
+ALLOWED_USER_OPEN_IDS=
 ```
 
-`run` 模式会拒绝空白名单，避免误把其他群或其他用户的消息转入 Raft。
+两个白名单留空表示不限制，即 Bot 所在的所有群和群成员都可以 @触发。需要缩小范围时，再填写逗号分隔的 `chat_id` 或 `open_id`；只配置其中一项也可以。
 
 Raft 身份和路由也必须显式配置，没有绑定项目作者的默认值：
 
@@ -100,13 +104,15 @@ macOS 启动脚本会使用 `caffeinate -is` 维持长连接。合盖或系统�
 | `FEISHU_APP_ID` | 无 | 飞书 App ID，必填 |
 | `FEISHU_APP_SECRET` | 无 | 飞书 App Secret，必填 |
 | `BRIDGE_MODE` | `run` | `discover` 只打印白名单 ID；`run` 正式桥接 |
-| `ALLOWED_CHAT_IDS` | 空 | 逗号分隔的飞书群白名单，run 必填 |
-| `ALLOWED_USER_OPEN_IDS` | 空 | 逗号分隔的飞书用户白名单，run 必填 |
+| `ALLOWED_CHAT_IDS` | 空 | 可选；逗号分隔的飞书群白名单，空表示所有群 |
+| `ALLOWED_USER_OPEN_IDS` | 空 | 可选；逗号分隔的飞书用户白名单，空表示所有用户 |
 | `RAFT_PROFILE` | 无 | External Agent 独立 CLI profile，必填 |
 | `RAFT_EXPECTED_HANDLE` | 无 | 启动时校验的 External Agent handle，必填 |
 | `RAFT_CHANNEL` | 无 | Raft 私有频道，必填且以 `#` 开头 |
 | `RAFT_TARGET_AGENT` | 无 | 固定处理 Agent，必填且以 `@` 开头 |
 | `RAFT_POLL_INTERVAL_MS` | `2000` | Raft inbox 轮询间隔 |
+| `RAFT_COMMAND_TIMEOUT_MS` | `30000` | 单次 Raft CLI 命令超时 |
+| `MAX_CONCURRENT_TOPICS` | `5` | 同时处理的话题数；超出后排队，同一话题内串行 |
 | `STATE_DIR` | `~/.feishu-raft-bridge` | snapshot、journal、PID 和日志目录 |
 | `FRB_CHANNEL_STALE_MS` | `90000` | 飞书连接静默失聪看门狗，`0` 关闭 |
 
@@ -120,6 +126,8 @@ src/
 ├── lark/
 │   ├── channel.ts
 │   ├── message.ts
+│   ├── history.ts
+│   ├── resource.ts
 │   ├── card.ts
 │   └── transport.ts
 ├── raft/client.ts
@@ -143,7 +151,7 @@ npm install
 cp .env.example .env
 ```
 
-然后在自己的 `.env` 中填写飞书 App、白名单和 Raft 身份/路由，先用 `BRIDGE_MODE=discover` 发现自己的群和用户 ID，确认后切换到 `run`。接收方必须使用自己的飞书 App、Raft External Agent、处理 Agent、私有频道和登录 profile，不能复用发送方的 `.env`、状态目录或凭据。
+然后在自己的 `.env` 中填写飞书 App 和 Raft 身份/路由。需要限制群或用户时，可先用 `BRIDGE_MODE=discover` 发现 ID，再填写可选白名单并切换到 `run`。接收方必须使用自己的飞书 App、Raft External Agent、处理 Agent、私有频道和登录 profile，不能复用发送方的 `.env`、状态目录或凭据。
 
 ## 恢复语义
 

@@ -1,5 +1,45 @@
 import { describe, it, expect } from "vitest";
-import { resolveStaleMs, shouldRebuildChannel } from "./channel.js";
+import { channelMsgToLarkEvent, resolveStaleMs, shouldRebuildChannel } from "./channel.js";
+
+describe("channelMsgToLarkEvent", () => {
+  it("keeps real topic roots when an omt thread id is present", () => {
+    expect(channelMsgToLarkEvent({
+      messageId: "om_reply",
+      chatId: "oc_chat",
+      senderId: "ou_user",
+      raw: { event: { message: {
+        message_id: "om_reply",
+        chat_id: "oc_chat",
+        thread_id: "omt_topic",
+        root_id: "om_root",
+        content: JSON.stringify({ text: "hello" }),
+      }, sender: { sender_id: { open_id: "ou_user" }, sender_type: "user" } } },
+    } as never)).toMatchObject({
+      thread_id: "omt_topic",
+      root_id: "om_root",
+      quoted_message_id: undefined,
+    });
+  });
+
+  it("treats an om root without an omt thread id as a quote", () => {
+    expect(channelMsgToLarkEvent({
+      messageId: "om_current",
+      chatId: "oc_chat",
+      senderId: "ou_user",
+      raw: { event: { message: {
+        message_id: "om_current",
+        chat_id: "oc_chat",
+        root_id: "om_quoted",
+        parent_id: "om_quoted",
+        content: JSON.stringify({ text: "hello" }),
+      }, sender: { sender_id: { open_id: "ou_user" }, sender_type: "user" } } },
+    } as never)).toMatchObject({
+      thread_id: undefined,
+      root_id: undefined,
+      quoted_message_id: "om_quoted",
+    });
+  });
+});
 
 describe("resolveStaleMs", () => {
   it("uses ctor value when given", () => {
@@ -10,7 +50,7 @@ describe("resolveStaleMs", () => {
     expect(resolveStaleMs(-5)).toBe(0);
   });
   it("defaults to 90s when nothing set", () => {
-    delete process.env.FCB_CHANNEL_STALE_MS;
+    delete process.env.FRB_CHANNEL_STALE_MS;
     expect(resolveStaleMs()).toBe(90_000);
   });
 });

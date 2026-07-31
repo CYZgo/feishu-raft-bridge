@@ -8,7 +8,7 @@ import { parseMessage } from "./lark/message.js";
 import { RaftClient } from "./raft/client.js";
 import { StateStore } from "./state/store.js";
 
-const VERSION = "0.3.3";
+const VERSION = "0.4.0";
 
 for (const method of ["log", "warn", "error"] as const) {
   const original = console[method].bind(console);
@@ -58,6 +58,7 @@ async function main(): Promise<void> {
     appId: config.appId,
     appSecret: config.appSecret,
     allowedChatIds: config.mode === "discover" ? new Set() : config.allowedChatIds,
+    receiveAllMessages: config.mode === "run",
   });
   let raft: RaftClient | undefined;
   let state: StateStore | undefined;
@@ -114,6 +115,7 @@ async function main(): Promise<void> {
       targetAgent: config.raftTargetAgent,
       allowedChatIds: config.allowedChatIds,
       allowedUserOpenIds: config.allowedUserOpenIds,
+      maxConcurrentTopics: config.maxConcurrentTopics,
     });
     await handler.run();
   } finally {

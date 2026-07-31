@@ -7,7 +7,7 @@
  * logic, which is what topic continuity depends on.
  */
 
-import type { LarkMessageEvent } from "./transport.js";
+import type { LarkMessageEvent, LarkMessageResource } from "./transport.js";
 
 export interface ParsedMessage {
   /** Session key — groups all messages in one logical conversation (topic). */
@@ -15,6 +15,10 @@ export interface ParsedMessage {
   chatId: string;
   messageId: string;
   senderOpenId: string;
+  senderName?: string;
+  messageType: string;
+  mentionedBot: boolean;
+  resources: LarkMessageResource[];
   /** Plain text with @-mention placeholders stripped. */
   text: string;
   /** Original event, passed through for logging / debugging. */
@@ -89,12 +93,58 @@ export function extractMessageTextContent(content: string): string {
   return stripAtPlaceholders(raw.trim());
 }
 
+function collectMessageResources(value: unknown, output: LarkMessageResource[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectMessageResources(item, output);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  const object = value as Record<string, unknown>;
+  if (typeof object["image_key"] === "string") {
+    output.push({ type: "image", fileKey: object["image_key"] });
+  }
+  if (typeof object["file_key"] === "string") {
+    const fileName = object["file_name"] ?? object["name"];
+    output.push({
+      type: "file",
+      fileKey: object["file_key"],
+      ...(typeof fileName === "string" && fileName.trim() ? { fileName: fileName.trim() } : {}),
+    });
+  }
+  for (const [key, item] of Object.entries(object)) {
+    if (key !== "image_key" && key !== "file_key") collectMessageResources(item, output);
+  }
+}
+
+export function extractMessageResources(
+  messageType: string,
+  content: string,
+): LarkMessageResource[] {
+  if (messageType !== "image" && messageType !== "file" && messageType !== "post") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    return [];
+  }
+  const resources: LarkMessageResource[] = [];
+  collectMessageResources(parsed, resources);
+  const expectedType = messageType === "image" || messageType === "file" ? messageType : undefined;
+  const filtered = expectedType ? resources.filter((item) => item.type === expectedType) : resources;
+  return [...new Map(filtered.map((item) => [`${item.type}:${item.fileKey}`, item])).values()];
+}
+
 export function parseMessage(event: LarkMessageEvent): ParsedMessage {
   return {
     threadId: sessionKeyOf(event), // same key the scheduler uses (see sessionKeyOf)
     chatId: event.chat_id,
     messageId: event.message_id,
     senderOpenId: event.sender_id,
+    senderName: event.sender_name,
+    messageType: event.message_type ?? "text",
+    mentionedBot: event.mentioned_bot ?? false,
+    resources:
+      event.resources ?? extractMessageResources(event.message_type ?? "text", event.content),
     text: extractMessageTextContent(event.content),
     raw: event,
   };

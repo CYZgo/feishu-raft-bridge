@@ -10,6 +10,14 @@
 // Inbound message shape
 // ---------------------------------------------------------------------------
 
+export type LarkResourceType = "image" | "file" | "audio" | "video" | "sticker";
+
+export interface LarkMessageResource {
+  type: LarkResourceType;
+  fileKey: string;
+  fileName?: string;
+}
+
 export interface LarkMessageEvent {
   message_id: string;
   chat_id: string;
@@ -18,8 +26,15 @@ export interface LarkMessageEvent {
   thread_id?: string;
   /** Root message id of the topic thread, whether or not that root mentioned the bot. */
   root_id?: string;
+  /** Message quoted by a top-level reply; this is context, not the topic root. */
+  quoted_message_id?: string;
   /** open_id of the sender */
   sender_id: string;
+  sender_name?: string;
+  sender_type?: string;
+  message_type?: string;
+  mentioned_bot?: boolean;
+  resources?: LarkMessageResource[];
   mentions?: Array<{
     key?: string;
     id: { open_id?: string; union_id?: string; user_id?: string | null };

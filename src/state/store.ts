@@ -1,5 +1,6 @@
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { LarkMessageResource } from "../lark/transport.js";
 
 export type BridgeStatus = "received" | "posted" | "running" | "replied" | "failed";
 
@@ -15,10 +16,14 @@ export interface BridgeMapping {
   status: BridgeStatus;
   lastRaftSeq?: number;
   responseText: string;
+  /** Missing in pre-0.4 snapshots; missing is interpreted as true. */
+  following?: boolean;
   createdAt: number;
   lastActiveAt: number;
   lastError?: string;
 }
+
+export type FeishuDeliveryMode = "request" | "background" | "stop";
 
 export interface PendingFeishuMessage {
   messageId: string;
@@ -26,10 +31,19 @@ export interface PendingFeishuMessage {
   threadId?: string;
   chatId: string;
   senderOpenId: string;
+  senderName?: string;
   text: string;
+  messageType?: string;
+  mentionedBot?: boolean;
+  resources?: LarkMessageResource[];
+  quotedMessageId?: string;
+  deliveryMode?: FeishuDeliveryMode;
   isTopLevel: boolean;
   receivedAt: number;
   cardMessageId?: string;
+  mediaPrepared?: boolean;
+  raftAttachmentIds?: string[];
+  mediaNotes?: string[];
 }
 
 export interface PendingRaftMessage {
@@ -55,7 +69,21 @@ interface Snapshot {
 type StoreEvent =
   | { kind: "feishu_received"; at: number; message: PendingFeishuMessage }
   | { kind: "feishu_card_created"; at: number; messageId: string; cardMessageId: string }
+  | {
+      kind: "feishu_media_prepared";
+      at: number;
+      messageId: string;
+      attachmentIds: string[];
+      mediaNotes: string[];
+    }
   | { kind: "feishu_posted"; at: number; messageId: string; mapping: BridgeMapping }
+  | {
+      kind: "feishu_following_changed";
+      at: number;
+      messageId: string;
+      rootId: string;
+      following: boolean;
+    }
   | { kind: "feishu_failed"; at: number; messageId: string; rootId: string; error: string }
   | { kind: "mapping_card_set"; at: number; rootId: string; cardMessageId: string }
   | { kind: "raft_received"; at: number; message: PendingRaftMessage }
@@ -118,6 +146,7 @@ export class StateStore {
       const parsed = JSON.parse(await readFile(snapshotPath, "utf8")) as Snapshot;
       if (parsed.version !== 1) throw new Error(`unsupported snapshot version: ${String(parsed.version)}`);
       state = parsed;
+      for (const mapping of Object.values(state.mappings)) mapping.following ??= true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -148,12 +177,12 @@ export class StateStore {
 
   getMappingByFeishuRoot(rootId: string): BridgeMapping | undefined {
     const mapping = this.state.mappings[rootId];
-    return mapping ? structuredClone(mapping) : undefined;
+    return mapping ? { ...structuredClone(mapping), following: mapping.following ?? true } : undefined;
   }
 
   getMappingByRaftTarget(target: string): BridgeMapping | undefined {
     const mapping = Object.values(this.state.mappings).find((item) => item.raftThreadTarget === target);
-    return mapping ? structuredClone(mapping) : undefined;
+    return mapping ? { ...structuredClone(mapping), following: mapping.following ?? true } : undefined;
   }
 
   isFeishuProcessed(messageId: string): boolean {
@@ -187,8 +216,36 @@ export class StateStore {
     await this.record({ kind: "feishu_card_created", at: Date.now(), messageId, cardMessageId });
   }
 
+  async setPendingFeishuMedia(
+    messageId: string,
+    attachmentIds: string[],
+    mediaNotes: string[],
+  ): Promise<void> {
+    await this.record({
+      kind: "feishu_media_prepared",
+      at: Date.now(),
+      messageId,
+      attachmentIds,
+      mediaNotes,
+    });
+  }
+
   async completeFeishu(messageId: string, mapping: BridgeMapping): Promise<void> {
     await this.record({ kind: "feishu_posted", at: Date.now(), messageId, mapping });
+  }
+
+  async completeFeishuFollowing(
+    messageId: string,
+    rootId: string,
+    following: boolean,
+  ): Promise<void> {
+    await this.record({
+      kind: "feishu_following_changed",
+      at: Date.now(),
+      messageId,
+      rootId,
+      following,
+    });
   }
 
   async failFeishu(messageId: string, rootId: string, error: string): Promise<void> {
@@ -256,15 +313,39 @@ export class StateStore {
         if (pending) pending.cardMessageId = event.cardMessageId;
         break;
       }
+      case "feishu_media_prepared": {
+        const pending = this.state.pendingFeishu[event.messageId];
+        if (pending) {
+          pending.mediaPrepared = true;
+          pending.raftAttachmentIds = event.attachmentIds;
+          pending.mediaNotes = event.mediaNotes;
+        }
+        break;
+      }
       case "feishu_posted":
         delete this.state.pendingFeishu[event.messageId];
         this.state.processedFeishuIds[event.messageId] = event.at;
-        this.state.mappings[event.mapping.feishuRootMessageId] = event.mapping;
+        this.state.mappings[event.mapping.feishuRootMessageId] = {
+          ...event.mapping,
+          following: event.mapping.following ?? true,
+        };
         break;
+      case "feishu_following_changed": {
+        delete this.state.pendingFeishu[event.messageId];
+        this.state.processedFeishuIds[event.messageId] = event.at;
+        const mapping = this.state.mappings[event.rootId];
+        if (mapping) {
+          mapping.following = event.following;
+          mapping.lastActiveAt = event.at;
+        }
+        break;
+      }
       case "feishu_failed": {
         const mapping = this.state.mappings[event.rootId];
         if (mapping) {
-          mapping.status = "failed";
+          if (this.state.pendingFeishu[event.messageId]?.deliveryMode !== "background") {
+            mapping.status = "failed";
+          }
           mapping.lastError = event.error;
           mapping.lastActiveAt = event.at;
         }

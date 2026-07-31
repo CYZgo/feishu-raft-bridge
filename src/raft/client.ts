@@ -14,6 +14,10 @@ export interface RaftSendResult {
   messageId: string;
 }
 
+export interface RaftAttachmentResult {
+  attachmentId: string;
+}
+
 export interface RaftClientOptions {
   bin: string;
   profile: string;
@@ -89,6 +93,12 @@ export function parseSendMessageId(output: string): string {
   throw new Error(`Raft send returned no message ID: ${output.slice(0, 500)}`);
 }
 
+export function parseAttachmentId(output: string): string {
+  const match = /Attachment ID:\s*([0-9a-f-]{36})/i.exec(output);
+  if (match?.[1]) return match[1];
+  throw new Error(`Raft attachment upload returned no attachment ID: ${output.slice(0, 500)}`);
+}
+
 export class RaftClient {
   private readonly opts: Required<RaftClientOptions>;
   private commandTail: Promise<void> = Promise.resolve();
@@ -115,9 +125,29 @@ export class RaftClient {
     }
   }
 
-  async send(target: string, body: string): Promise<RaftSendResult> {
+  async uploadAttachment(
+    target: string,
+    filePath: string,
+    mimeType?: string,
+  ): Promise<RaftAttachmentResult> {
     return this.enqueue(async () => {
-      let result = await this.run(["message", "send", "--json", "--target", target], body);
+      const args = ["attachment", "upload", "--path", filePath, "--target", target];
+      if (mimeType) args.push("--mime-type", mimeType);
+      const result = await this.run(args);
+      this.ensureSuccess(result, `attachment upload to ${target}`);
+      return { attachmentId: parseAttachmentId(result.stdout) };
+    });
+  }
+
+  async send(
+    target: string,
+    body: string,
+    attachmentIds: readonly string[] = [],
+  ): Promise<RaftSendResult> {
+    return this.enqueue(async () => {
+      const args = ["message", "send", "--json", "--target", target];
+      for (const attachmentId of attachmentIds) args.push("--attachment-id", attachmentId);
+      let result = await this.run(args, body);
       let combined = `${result.stdout}\n${result.stderr}`;
       if (combined.includes("Freshness hold")) {
         const checked = await this.run(["message", "check"]);

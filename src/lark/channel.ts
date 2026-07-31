@@ -12,7 +12,7 @@
  */
 
 import { createLarkChannel } from "@larksuiteoapi/node-sdk";
-import type { LarkMessageEvent } from "./transport.js";
+import type { LarkMessageEvent, LarkMessageResource } from "./transport.js";
 import { AsyncQueue } from "./transport.js";
 import type { OutboundCardClient } from "./card.js";
 import {
@@ -20,6 +20,11 @@ import {
   type ThreadHistoryMessage,
   type ThreadMessageApi,
 } from "./history.js";
+import {
+  downloadMessageResource,
+  type DownloadedResource,
+  type MessageResourceApi,
+} from "./resource.js";
 
 // ---------------------------------------------------------------------------
 // Minimal structural slice of the SDK surface we touch.
@@ -31,10 +36,14 @@ interface ChannelNormalizedMessage {
   chatId?: string;
   chatType?: string;
   senderId?: string;
+  senderName?: string;
   threadId?: string;
   rootId?: string;
   createTime?: number;
   content?: string;
+  rawContentType?: string;
+  mentionedBot?: boolean;
+  resources?: LarkMessageResource[];
   /** Raw im.message.receive_v1 event body (present when includeRawInMessage). */
   raw?: unknown;
 }
@@ -60,6 +69,7 @@ interface LarkChannel {
             data: { content: string; msg_type: string; reply_in_thread?: boolean };
           }): Promise<RawReplyResult>;
         };
+        messageResource: MessageResourceApi;
       };
     };
   };
@@ -78,7 +88,12 @@ function stripAtMarkup(s: string): string {
  */
 export function channelMsgToLarkEvent(msg: ChannelNormalizedMessage): LarkMessageEvent | null {
   const raw = msg.raw as
-    | { event?: { message?: Record<string, unknown>; sender?: { sender_id?: { open_id?: string } } } }
+    | {
+        event?: {
+          message?: Record<string, unknown>;
+          sender?: { sender_id?: { open_id?: string }; sender_type?: string };
+        };
+      }
     | undefined;
   const m = raw?.event?.message;
   const senderOpenId = raw?.event?.sender?.sender_id?.open_id ?? msg.senderId;
@@ -87,9 +102,11 @@ export function channelMsgToLarkEvent(msg: ChannelNormalizedMessage): LarkMessag
   const chat_id = (m?.["chat_id"] as string) ?? msg.chatId;
   if (!message_id || !chat_id || !senderOpenId) return null; // can't route without these
 
-  const thread_id =
-    (m?.["thread_id"] as string) ?? msg.threadId ?? (m?.["root_id"] as string) ?? msg.rootId;
-  const root_id = (m?.["root_id"] as string) ?? msg.rootId ?? undefined;
+  const rawThreadId = (m?.["thread_id"] as string) ?? msg.threadId;
+  const thread_id = rawThreadId?.startsWith("omt_") ? rawThreadId : undefined;
+  const rawRootId = (m?.["root_id"] as string) ?? msg.rootId ?? undefined;
+  const root_id = thread_id ? rawRootId : undefined;
+  const quoted_message_id = !thread_id ? rawRootId : undefined;
 
   const rawContent = typeof m?.["content"] === "string" ? (m["content"] as string) : undefined;
   const content = rawContent ?? JSON.stringify({ text: stripAtMarkup(msg.content ?? "") });
@@ -100,7 +117,13 @@ export function channelMsgToLarkEvent(msg: ChannelNormalizedMessage): LarkMessag
     chat_type: (m?.["chat_type"] as string) ?? msg.chatType ?? "group",
     thread_id,
     root_id,
+    quoted_message_id,
     sender_id: senderOpenId,
+    sender_name: msg.senderName,
+    sender_type: raw?.event?.sender?.sender_type,
+    message_type: (m?.["message_type"] as string) ?? msg.rawContentType ?? "text",
+    mentioned_bot: msg.mentionedBot ?? false,
+    resources: msg.resources ?? [],
     mentions: (m?.["mentions"] as LarkMessageEvent["mentions"]) ?? undefined,
     content,
     create_time: (m?.["create_time"] as string) ?? String(msg.createTime ?? Date.now()),
@@ -116,6 +139,8 @@ export interface ChannelClientOptions {
   appSecret: string;
   /** Allowed group chat_ids; empty = all groups. */
   allowedChatIds: ReadonlySet<string>;
+  /** Receive ordinary group messages so mapped topics can be followed. */
+  receiveAllMessages?: boolean;
   /**
    * 失聪看门狗阈值(ms)。WS 重连后,飞书网关偶尔会停止往新连接推事件(服务端
    * slot cycling),SDK 不会报错 → bot 静默失聪,@ 消息收不到直到下次重连。
@@ -194,6 +219,7 @@ export class ChannelClient {
   async listThreadMessagesBefore(
     threadOrRootId: string,
     beforeMessageId: string,
+    quotedMessageId?: string,
   ): Promise<ThreadHistoryMessage[]> {
     await this.connect();
     if (!this.channel) throw new Error("[channel] cannot read thread history while disconnected");
@@ -201,7 +227,18 @@ export class ChannelClient {
       this.channel.rawClient.im.v1.message as unknown as ThreadMessageApi,
       threadOrRootId,
       beforeMessageId,
+      {},
+      quotedMessageId,
     );
+  }
+
+  async downloadResource(
+    messageId: string,
+    resource: LarkMessageResource,
+  ): Promise<DownloadedResource> {
+    await this.connect();
+    if (!this.channel) throw new Error("[channel] cannot download a resource while disconnected");
+    return downloadMessageResource(this.channel.rawClient.im.v1.messageResource, messageId, resource);
   }
 
   /** Async iterator over inbound @-mention events. Connects on first call. */
@@ -225,9 +262,10 @@ export class ChannelClient {
     const channel = createLarkChannel({
       appId: this.opts.appId,
       appSecret: this.opts.appSecret,
-      // Only deliver group messages that @ this bot, in allowed chats.
       policy: {
-        requireMention: true,
+        requireMention: !this.opts.receiveAllMessages,
+        respondToMentionAll: Boolean(this.opts.receiveAllMessages),
+        dmMode: "disabled",
         groupAllowlist: [...this.opts.allowedChatIds],
       },
       includeRawInMessage: true,
@@ -241,6 +279,7 @@ export class ChannelClient {
         log(`dropped unmappable message ${String(msg.messageId ?? "?")}`);
         return;
       }
+      if (ev.sender_type === "app" || ev.sender_id === channel.botIdentity?.openId) return;
       log(
         `dispatching message_id=${ev.message_id} root_id=${ev.root_id ?? "·"} thread_id=${ev.thread_id ?? "·"}`,
       );

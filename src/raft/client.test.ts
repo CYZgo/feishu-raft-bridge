@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseInbox, parseSendMessageId } from "./client.js";
+import { parseAttachmentId, parseInbox, parseSendMessageId } from "./client.js";
 
 describe("parseInbox", () => {
   it("parses multiple messages and multiline bodies", () => {
@@ -51,5 +51,13 @@ describe("parseSendMessageId", () => {
         "Message sent to #bridge-tasks. Message ID: abcdefab-1234-1234-1234-123456789abc",
       ),
     ).toBe("abcdefab-1234-1234-1234-123456789abc");
+  });
+});
+
+describe("parseAttachmentId", () => {
+  it("parses the canonical attachment upload receipt", () => {
+    expect(parseAttachmentId(
+      "Attachment uploaded. Attachment ID: 12345678-1234-1234-1234-123456789abc",
+    )).toBe("12345678-1234-1234-1234-123456789abc");
   });
 });

@@ -116,6 +116,40 @@ describe("StateStore", () => {
     expect(store.pendingFeishuMessages()).toHaveLength(1);
   });
 
+  it("persists prepared media and follow-state changes", async () => {
+    const store = await StateStore.load(snapshotPath, journalPath, { compactEvery: 100 });
+    await store.beginFeishu({
+      ...feishu(),
+      resources: [{ type: "image", fileKey: "img-1" }],
+      deliveryMode: "request",
+    });
+    await store.setPendingFeishuMedia("om_root", ["attachment-1"], ["图片已附加"]);
+    expect(store.pendingFeishuMessages()[0]).toMatchObject({
+      mediaPrepared: true,
+      raftAttachmentIds: ["attachment-1"],
+      mediaNotes: ["图片已附加"],
+    });
+
+    await store.completeFeishu("om_root", mapping());
+    await store.beginFeishu({ ...feishu(), messageId: "om_stop", deliveryMode: "stop" });
+    await store.completeFeishuFollowing("om_stop", "om_root", false);
+    expect(store.getMappingByFeishuRoot("om_root")?.following).toBe(false);
+    expect(store.isFeishuProcessed("om_stop")).toBe(true);
+  });
+
+  it("defaults pre-0.4 mappings to following", async () => {
+    await writeFile(snapshotPath, `${JSON.stringify({
+      version: 1,
+      mappings: { om_root: mapping() },
+      processedFeishuIds: {},
+      processedRaftIds: {},
+      pendingFeishu: {},
+      pendingRaft: {},
+    })}\n`, "utf8");
+    const store = await StateStore.load(snapshotPath, journalPath);
+    expect(store.getMappingByFeishuRoot("om_root")?.following).toBe(true);
+  });
+
   it("ignores a truncated final journal record", async () => {
     await writeFile(
       journalPath,

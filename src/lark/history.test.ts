@@ -70,12 +70,14 @@ describe("fetchThreadMessagesBefore", () => {
         senderName: "Alice",
         messageType: "text",
         text: "根消息",
+        resources: [],
       },
       {
         messageId: "om_card",
         senderName: "Helper",
         messageType: "interactive",
         text: "[卡片消息] 阶段状态 / 处理中",
+        resources: [],
       },
     ]);
     expect(get).not.toHaveBeenCalled();
@@ -118,6 +120,51 @@ describe("fetchThreadMessagesBefore", () => {
     expect(get).toHaveBeenCalledWith({ path: { message_id: "om_root" } });
     expect(list.mock.calls[0]?.[0].params.container_id).toBe("omt_topic");
     expect(messages[0]?.senderName).toBe("群成员 1");
+  });
+
+  it("prepends a quoted message that is outside the new thread", async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          items: [{
+            message_id: "om_current",
+            thread_id: "omt_new",
+            root_id: "om_quoted",
+            parent_id: "om_quoted",
+          }],
+        },
+      })
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          items: [{
+            message_id: "om_quoted",
+            msg_type: "file",
+            sender: { sender_type: "user", sender_name: "Alice" },
+            body: { content: JSON.stringify({ file_key: "file-1", file_name: "plan.pdf" }) },
+          }],
+        },
+      });
+    const list = vi.fn(async () => ({
+      code: 0,
+      data: {
+        has_more: false,
+        items: [{ message_id: "om_current", msg_type: "text", body: { content: "{}" } }],
+      },
+    }));
+    const api = { get, list } as unknown as ThreadMessageApi;
+
+    await expect(
+      fetchThreadMessagesBefore(api, "om_current", "om_current", { attempts: 1 }),
+    ).resolves.toEqual([{
+      messageId: "om_quoted",
+      senderName: "Alice",
+      messageType: "file",
+      text: "[文件：plan.pdf]",
+      resources: [{ type: "file", fileKey: "file-1", fileName: "plan.pdf" }],
+    }]);
   });
 });
 

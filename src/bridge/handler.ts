@@ -1,29 +1,45 @@
-import type { ChannelClient } from "../lark/channel.js";
 import type { CardRenderer } from "../lark/card.js";
+import type { ChannelClient } from "../lark/channel.js";
 import type { ThreadHistoryMessage } from "../lark/history.js";
 import { parseMessage, sessionKeyOf } from "../lark/message.js";
-import type { LarkMessageEvent } from "../lark/transport.js";
+import type { DownloadedResource } from "../lark/resource.js";
+import type { LarkMessageEvent, LarkMessageResource } from "../lark/transport.js";
 import type { RaftClient, RaftInboxMessage } from "../raft/client.js";
 import type {
   BridgeMapping,
+  FeishuDeliveryMode,
   PendingFeishuMessage,
   PendingRaftMessage,
   StateStore,
 } from "../state/store.js";
 
-const MAX_CONCURRENT_TOPICS = 5;
 const MAX_RESPONSE_TEXT = 16_000;
+const STOP_FOLLOWING_COMMAND = "/停止关注";
 
 interface FeishuSource {
   events(): AsyncIterable<LarkMessageEvent>;
   listThreadMessagesBefore(
     threadOrRootId: string,
     beforeMessageId: string,
+    quotedMessageId?: string,
   ): Promise<ThreadHistoryMessage[]>;
+  downloadResource(
+    messageId: string,
+    resource: LarkMessageResource,
+  ): Promise<DownloadedResource>;
 }
 
 interface RaftTransport {
-  send(target: string, body: string): Promise<{ messageId: string }>;
+  send(
+    target: string,
+    body: string,
+    attachmentIds?: readonly string[],
+  ): Promise<{ messageId: string }>;
+  uploadAttachment(
+    target: string,
+    filePath: string,
+    mimeType?: string,
+  ): Promise<{ attachmentId: string }>;
   events(): AsyncIterable<RaftInboxMessage>;
   lookupSeq(target: string, messageId: string): Promise<number | undefined>;
 }
@@ -37,6 +53,7 @@ export interface BridgeHandlerDeps {
   targetAgent: string;
   allowedChatIds: ReadonlySet<string>;
   allowedUserOpenIds: ReadonlySet<string>;
+  maxConcurrentTopics?: number;
 }
 
 function sanitizeUserText(text: string): string {
@@ -50,22 +67,37 @@ function formatHistoryMessage(message: ThreadHistoryMessage, index: number): str
   return [`${index + 1}. ${sender}：${firstLine}`, ...rest.map((line) => `   ${line}`)].join("\n");
 }
 
+function withMediaNotes(body: string, mediaNotes: readonly string[]): string {
+  if (mediaNotes.length === 0) return body;
+  return [body, "", "附件：", ...mediaNotes.map((note) => `- ${note}`)].join("\n");
+}
+
 export function buildRaftMessage(
   message: PendingFeishuMessage,
   targetAgent: string,
   history: ThreadHistoryMessage[] = [],
 ): string {
-  if (history.length === 0) return [targetAgent, "", sanitizeUserText(message.text)].join("\n");
-  return [
-    targetAgent,
-    "",
-    "以下是该飞书话题在本次 @机器人之前的全部消息，已按时间顺序排列：",
-    "",
-    ...history.map(formatHistoryMessage),
-    "",
-    "当前请求：",
-    sanitizeUserText(message.text),
-  ].join("\n");
+  const current = sanitizeUserText(message.text) || "[无文字内容]";
+  const body =
+    history.length === 0
+      ? [targetAgent, "", current].join("\n")
+      : [
+          targetAgent,
+          "",
+          "以下是该飞书话题在本次 @机器人之前的全部消息，已按时间顺序排列：",
+          "",
+          ...history.map(formatHistoryMessage),
+          "",
+          "当前请求：",
+          current,
+        ].join("\n");
+  return withMediaNotes(body, message.mediaNotes ?? []);
+}
+
+export function buildBackgroundRaftMessage(message: PendingFeishuMessage): string {
+  const sender = sanitizeUserText(message.senderName ?? "") || "飞书群成员";
+  const content = sanitizeUserText(message.text) || "[无文字内容]";
+  return withMediaNotes(`[飞书话题消息 · ${sender}]\n${content}`, message.mediaNotes ?? []);
 }
 
 function appendResponse(existing: string, next: string): string {
@@ -75,8 +107,28 @@ function appendResponse(existing: string, next: string): string {
     : `[较早回复已截断]\n\n${combined.slice(combined.length - MAX_RESPONSE_TEXT)}`;
 }
 
+function isAllowed(value: string, allowlist: ReadonlySet<string>): boolean {
+  return allowlist.size === 0 || allowlist.has(value);
+}
+
+function supportedResources(resources: readonly LarkMessageResource[]): LarkMessageResource[] {
+  return resources.filter((resource) => resource.type === "image" || resource.type === "file");
+}
+
+function legacyQuotedMessageId(message: PendingFeishuMessage): string | undefined {
+  if (message.quotedMessageId) return message.quotedMessageId;
+  if (
+    message.rootId !== message.messageId &&
+    (!message.threadId || !message.threadId.startsWith("omt_"))
+  ) {
+    return message.rootId;
+  }
+  return undefined;
+}
+
 export class BridgeHandler {
   private readonly deps: BridgeHandlerDeps;
+  private readonly maxConcurrentTopics: number;
   private readonly topicQueues = new Map<string, Promise<void>>();
   private readonly feishuInFlight = new Set<string>();
   private readonly raftInFlight = new Set<string>();
@@ -86,6 +138,7 @@ export class BridgeHandler {
 
   constructor(deps: BridgeHandlerDeps) {
     this.deps = deps;
+    this.maxConcurrentTopics = Math.max(1, Math.floor(deps.maxConcurrentTopics ?? 5));
   }
 
   async run(): Promise<void> {
@@ -101,32 +154,58 @@ export class BridgeHandler {
 
   async handleFeishuEvent(event: LarkMessageEvent): Promise<void> {
     const parsed = parseMessage(event);
-    if (!this.deps.allowedChatIds.has(parsed.chatId)) {
+    if (parsed.raw.chat_type === "p2p") return;
+    if (parsed.raw.sender_type === "app") return;
+    if (!isAllowed(parsed.chatId, this.deps.allowedChatIds)) {
       console.warn(`[handler] rejected chat_id=${parsed.chatId}`);
       return;
     }
-    if (!this.deps.allowedUserOpenIds.has(parsed.senderOpenId)) {
+    if (!isAllowed(parsed.senderOpenId, this.deps.allowedUserOpenIds)) {
       console.warn(`[handler] rejected sender_open_id=${parsed.senderOpenId}`);
-      return;
-    }
-    if (!parsed.text.trim()) {
-      console.warn(`[handler] ignored empty message_id=${parsed.messageId}`);
       return;
     }
     if (this.deps.stateStore.isFeishuProcessed(parsed.messageId)) return;
 
+    const currentRootId = parsed.threadId;
+    const mapping = this.deps.stateStore.getMappingByFeishuRoot(currentRootId);
+    const isStop = parsed.mentionedBot && parsed.text.trim() === STOP_FOLLOWING_COMMAND;
+    let deliveryMode: FeishuDeliveryMode;
+    if (isStop) deliveryMode = "stop";
+    else if (parsed.mentionedBot) deliveryMode = "request";
+    else if (mapping?.following !== false) deliveryMode = mapping ? "background" : "request";
+    else return;
+
+    // receive-all mode exposes ordinary messages. An unmapped ordinary message is
+    // not a request and is intentionally ignored until somebody explicitly @s.
+    if (!parsed.mentionedBot && !mapping) return;
+
+    const resources = supportedResources(parsed.resources);
+    if (!parsed.text.trim() && resources.length === 0 && deliveryMode !== "stop") {
+      console.warn(`[handler] ignored empty/unsupported message_id=${parsed.messageId}`);
+      return;
+    }
+
     const pending: PendingFeishuMessage = {
       messageId: parsed.messageId,
-      rootId: parsed.threadId,
+      rootId: currentRootId,
       threadId: event.thread_id,
       chatId: parsed.chatId,
       senderOpenId: parsed.senderOpenId,
+      senderName: parsed.senderName,
       text: parsed.text,
+      messageType: parsed.messageType,
+      mentionedBot: parsed.mentionedBot,
+      resources,
+      quotedMessageId: event.quoted_message_id,
+      deliveryMode,
       isTopLevel: !event.root_id,
       receivedAt: Date.now(),
     };
     await this.deps.stateStore.beginFeishu(pending);
-    await this.forwardFeishu(pending);
+    const stored = this.deps.stateStore
+      .pendingFeishuMessages()
+      .find((message) => message.messageId === pending.messageId);
+    await this.forwardFeishu(stored ?? pending);
   }
 
   async handleRaftMessage(message: RaftInboxMessage | PendingRaftMessage): Promise<void> {
@@ -161,12 +240,16 @@ export class BridgeHandler {
       if (this.closed) break;
       const key = sessionKeyOf(event);
       const previous = this.topicQueues.get(key) ?? Promise.resolve();
+      let acquired = false;
       const current = previous
-        .then(() => this.acquire())
+        .then(async () => {
+          await this.acquire();
+          acquired = true;
+        })
         .then(() => this.handleFeishuEvent(event))
         .catch((error: unknown) => console.error(`[handler] Feishu ${event.message_id} failed:`, error))
         .finally(() => {
-          this.release();
+          if (acquired) this.release();
           if (this.topicQueues.get(key) === current) this.topicQueues.delete(key);
         });
       this.topicQueues.set(key, current);
@@ -228,9 +311,19 @@ export class BridgeHandler {
 
   private async forwardFeishuOnce(pending: PendingFeishuMessage): Promise<void> {
     if (this.deps.stateStore.isFeishuProcessed(pending.messageId)) return;
-    const existing = this.deps.stateStore.getMappingByFeishuRoot(pending.rootId);
+
+    const quotedMessageId = legacyQuotedMessageId(pending);
+    const rootId = quotedMessageId ? pending.messageId : pending.rootId;
+    const existing = this.deps.stateStore.getMappingByFeishuRoot(rootId);
+    const mode = pending.deliveryMode ?? "request";
+
+    if (mode === "stop") {
+      await this.stopFollowing(pending, rootId, existing);
+      return;
+    }
+
     let cardMessageId = pending.cardMessageId;
-    if (!cardMessageId) {
+    if (mode === "request" && !cardMessageId) {
       try {
         cardMessageId = await this.deps.cardRenderer.start(pending.messageId, { replyInThread: true });
         await this.deps.stateStore.setPendingFeishuCard(pending.messageId, cardMessageId);
@@ -242,21 +335,31 @@ export class BridgeHandler {
     }
 
     try {
-      if (pending.isTopLevel || !existing) {
-        if (existing) return;
-        const history = pending.isTopLevel
-          ? []
-          : await this.deps.client.listThreadMessagesBefore(
-              pending.threadId ?? pending.rootId,
-              pending.messageId,
-            );
+      if (mode === "background" && !existing) {
+        // A mapping can disappear only if state was externally replaced. Do not
+        // turn a silent message into a new request during replay.
+        await this.deps.stateStore.completeFeishuFollowing(pending.messageId, rootId, true);
+        return;
+      }
+
+      if (!existing) {
+        const history =
+          !pending.isTopLevel || quotedMessageId
+            ? await this.deps.client.listThreadMessagesBefore(
+                pending.threadId?.startsWith("omt_") ? pending.threadId : rootId,
+                pending.messageId,
+                quotedMessageId,
+              )
+            : [];
+        await this.prepareMedia(pending, history, this.deps.raftChannel);
         const sent = await this.deps.raft.send(
           this.deps.raftChannel,
           buildRaftMessage(pending, this.deps.targetAgent, history),
+          pending.raftAttachmentIds,
         );
         const now = Date.now();
         const mapping: BridgeMapping = {
-          feishuRootMessageId: pending.rootId,
+          feishuRootMessageId: rootId,
           feishuChatId: pending.chatId,
           feishuMessageId: pending.messageId,
           feishuCardMessageId: cardMessageId,
@@ -266,6 +369,7 @@ export class BridgeHandler {
           targetAgent: this.deps.targetAgent,
           status: "posted",
           responseText: "",
+          following: true,
           createdAt: now,
           lastActiveAt: now,
         };
@@ -276,22 +380,29 @@ export class BridgeHandler {
         return;
       }
 
-      await this.deps.raft.send(
-        existing.raftThreadTarget,
-        buildRaftMessage(pending, this.deps.targetAgent),
-      );
+      await this.prepareMedia(pending, [], existing.raftThreadTarget);
+      const body =
+        mode === "background"
+          ? buildBackgroundRaftMessage(pending)
+          : buildRaftMessage(pending, this.deps.targetAgent);
+      await this.deps.raft.send(existing.raftThreadTarget, body, pending.raftAttachmentIds);
       const updated: BridgeMapping = {
         ...existing,
         feishuMessageId: pending.messageId,
-        feishuCardMessageId: cardMessageId,
         feishuSenderOpenId: pending.senderOpenId,
-        status: "running",
-        responseText: "",
+        following: true,
         lastActiveAt: Date.now(),
         lastError: undefined,
+        ...(mode === "request"
+          ? {
+              feishuCardMessageId: cardMessageId,
+              status: "running" as const,
+              responseText: "",
+            }
+          : {}),
       };
       await this.deps.stateStore.completeFeishu(pending.messageId, updated);
-      if (cardMessageId) {
+      if (mode === "request" && cardMessageId) {
         await this.safePatch(cardMessageId, {
           status: "working",
           text: "已收到新的飞书补充，等待处理结果...",
@@ -299,7 +410,7 @@ export class BridgeHandler {
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      await this.deps.stateStore.failFeishu(pending.messageId, pending.rootId, reason);
+      await this.deps.stateStore.failFeishu(pending.messageId, rootId, reason);
       if (cardMessageId) {
         await this.safePatch(cardMessageId, {
           status: "failure",
@@ -309,6 +420,84 @@ export class BridgeHandler {
       }
       throw error;
     }
+  }
+
+  private async stopFollowing(
+    pending: PendingFeishuMessage,
+    rootId: string,
+    existing: BridgeMapping | undefined,
+  ): Promise<void> {
+    let cardMessageId = pending.cardMessageId;
+    if (!cardMessageId) {
+      cardMessageId = await this.deps.cardRenderer.start(pending.messageId, { replyInThread: true });
+      await this.deps.stateStore.setPendingFeishuCard(pending.messageId, cardMessageId);
+      pending.cardMessageId = cardMessageId;
+    }
+    await this.deps.stateStore.completeFeishuFollowing(pending.messageId, rootId, false);
+    await this.safePatch(cardMessageId, {
+      status: "reply",
+      text: existing
+        ? "已停止关注该话题。后续普通消息不会再同步；再次 @机器人即可恢复。"
+        : "该话题尚未开始关注；后续普通消息不会同步。",
+    });
+  }
+
+  private async prepareMedia(
+    pending: PendingFeishuMessage,
+    history: readonly ThreadHistoryMessage[],
+    target: string,
+  ): Promise<void> {
+    if (pending.mediaPrepared) return;
+
+    const attachmentIds: string[] = [];
+    const notes: string[] = [];
+    const sources: Array<{
+      messageId: string;
+      label: string;
+      resources: readonly LarkMessageResource[];
+    }> = [
+      ...history.map((message) => ({
+        messageId: message.messageId,
+        label: `历史消息 ${message.senderName}`,
+        resources: supportedResources(message.resources),
+      })),
+      {
+        messageId: pending.messageId,
+        label: "当前消息",
+        resources: supportedResources(pending.resources ?? []),
+      },
+    ];
+
+    for (const source of sources) {
+      for (const resource of source.resources) {
+        let downloaded: DownloadedResource | undefined;
+        try {
+          downloaded = await this.deps.client.downloadResource(source.messageId, resource);
+          const uploaded = await this.deps.raft.uploadAttachment(
+            target,
+            downloaded.path,
+            downloaded.mimeType,
+          );
+          attachmentIds.push(uploaded.attachmentId);
+          notes.push(`${source.label}的${resource.type === "image" ? "图片" : "文件"} ${downloaded.fileName}（已附加）`);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          const name = resource.fileName ? ` ${sanitizeUserText(resource.fileName)}` : "";
+          notes.push(`${source.label}的${resource.type === "image" ? "图片" : "文件"}${name}转发失败：${reason.slice(0, 300)}`);
+        } finally {
+          await downloaded?.cleanup().catch((error: unknown) =>
+            console.warn(`[handler] temporary resource cleanup failed:`, error),
+          );
+        }
+        pending.raftAttachmentIds = [...attachmentIds];
+        pending.mediaNotes = [...notes];
+      }
+    }
+
+    await this.deps.stateStore.setPendingFeishuMedia(pending.messageId, attachmentIds, notes);
+    pending.raftAttachmentIds = [...attachmentIds];
+    pending.mediaNotes = [...notes];
+    pending.mediaPrepared = true;
   }
 
   private async forwardRaft(pending: PendingRaftMessage, initial: BridgeMapping): Promise<void> {
@@ -326,7 +515,7 @@ export class BridgeHandler {
     const mapping = this.deps.stateStore.getMappingByFeishuRoot(initial.feishuRootMessageId) ?? initial;
     let cardMessageId = mapping.feishuCardMessageId;
     if (!cardMessageId) {
-      cardMessageId = await this.deps.cardRenderer.start(mapping.feishuRootMessageId, { replyInThread: true });
+      cardMessageId = await this.deps.cardRenderer.start(mapping.feishuMessageId, { replyInThread: true });
       await this.deps.stateStore.setMappingCard(mapping.feishuRootMessageId, cardMessageId);
     }
     const responseText = appendResponse(mapping.responseText, pending.body);
@@ -351,7 +540,7 @@ export class BridgeHandler {
   }
 
   private acquire(): Promise<void> {
-    if (this.runningTopics < MAX_CONCURRENT_TOPICS) {
+    if (this.runningTopics < this.maxConcurrentTopics) {
       this.runningTopics++;
       return Promise.resolve();
     }

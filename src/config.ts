@@ -33,6 +33,7 @@ const EnvSchema = z.object({
     .min(1, "RAFT_TARGET_AGENT is required"),
   RAFT_POLL_INTERVAL_MS: z.string().optional(),
   RAFT_COMMAND_TIMEOUT_MS: z.string().optional(),
+  MAX_CONCURRENT_TOPICS: z.string().optional(),
   STATE_DIR: z.string().optional(),
 });
 
@@ -50,6 +51,7 @@ export interface Config {
   raftTargetAgent: string;
   raftPollIntervalMs: number;
   raftCommandTimeoutMs: number;
+  maxConcurrentTopics: number;
   stateDir: string;
   snapshotPath: string;
   journalPath: string;
@@ -82,13 +84,6 @@ export function loadConfig(envSource: NodeJS.ProcessEnv = process.env): Config {
   const mode = env.BRIDGE_MODE ?? "run";
   const allowedChatIds = csvSet(env.ALLOWED_CHAT_IDS);
   const allowedUserOpenIds = csvSet(env.ALLOWED_USER_OPEN_IDS);
-  if (mode === "run" && (allowedChatIds.size === 0 || allowedUserOpenIds.size === 0)) {
-    throw new Error(
-      "BRIDGE_MODE=run requires non-empty ALLOWED_CHAT_IDS and ALLOWED_USER_OPEN_IDS. " +
-        "Use BRIDGE_MODE=discover only to observe IDs without forwarding messages.",
-    );
-  }
-
   const raftChannel = env.RAFT_CHANNEL;
   const raftTargetAgent = env.RAFT_TARGET_AGENT;
   const raftExpectedHandle = env.RAFT_EXPECTED_HANDLE;
@@ -112,6 +107,7 @@ export function loadConfig(envSource: NodeJS.ProcessEnv = process.env): Config {
     raftTargetAgent,
     raftPollIntervalMs: positiveNumber(env.RAFT_POLL_INTERVAL_MS, 2_000),
     raftCommandTimeoutMs: positiveNumber(env.RAFT_COMMAND_TIMEOUT_MS, 30_000),
+    maxConcurrentTopics: Math.max(1, Math.floor(positiveNumber(env.MAX_CONCURRENT_TOPICS, 5))),
     stateDir,
     snapshotPath: path.join(stateDir, "state.snapshot.json"),
     journalPath: path.join(stateDir, "events.ndjson"),

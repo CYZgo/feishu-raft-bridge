@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseMessage, sessionKeyOf } from "./message.js";
+import { extractMessageResources, parseMessage, sessionKeyOf } from "./message.js";
 import type { LarkMessageEvent } from "./transport.js";
 
 function ev(partial: Partial<LarkMessageEvent>): LarkMessageEvent {
@@ -43,6 +43,27 @@ describe("parseMessage", () => {
   it("falls back to raw content string on invalid JSON", () => {
     const p = parseMessage(ev({ content: "not json @_user_1 plain" }));
     expect(p.text).toBe("not json plain");
+  });
+
+  it("extracts and deduplicates image/file resources from posts", () => {
+    const content = JSON.stringify({
+      content: [[
+        { tag: "img", image_key: "img-1" },
+        { tag: "file", file_key: "file-1", file_name: "plan.pdf" },
+        { tag: "img", image_key: "img-1" },
+      ]],
+    });
+    expect(extractMessageResources("post", content)).toEqual([
+      { type: "image", fileKey: "img-1" },
+      { type: "file", fileKey: "file-1", fileName: "plan.pdf" },
+    ]);
+  });
+
+  it("does not mistake video payload keys for supported files/images", () => {
+    expect(extractMessageResources(
+      "media",
+      JSON.stringify({ file_key: "video-1", image_key: "cover-1" }),
+    )).toEqual([]);
   });
 });
 
