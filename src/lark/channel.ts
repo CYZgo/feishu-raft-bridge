@@ -149,6 +149,23 @@ export function channelMsgToLarkEvent(
   };
 }
 
+export function applyFetchedMessageRelation(
+  event: LarkMessageEvent,
+  relation: { thread_id?: string; root_id?: string },
+): LarkMessageEvent {
+  const threadId = relation.thread_id?.startsWith("omt_") ? relation.thread_id : undefined;
+  if (threadId) {
+    return {
+      ...event,
+      thread_id: threadId,
+      root_id: relation.root_id,
+      quoted_message_id: undefined,
+    };
+  }
+  if (event.quoted_message_id || !relation.root_id) return event;
+  return { ...event, quoted_message_id: relation.root_id };
+}
+
 // ---------------------------------------------------------------------------
 // ChannelClient
 // ---------------------------------------------------------------------------
@@ -213,6 +230,7 @@ export function shouldRebuildChannel(a: {
 export class ChannelClient {
   private readonly opts: ChannelClientOptions;
   private readonly queue = new AsyncQueue<LarkMessageEvent>();
+  private inboundTail: Promise<void> = Promise.resolve();
   private channel: LarkChannel | null = null;
   private connected = false;
   private closed = false;
@@ -299,10 +317,29 @@ export class ChannelClient {
         return;
       }
       if (ev.sender_type === "app" || ev.sender_id === channel.botIdentity?.openId) return;
-      log(
-        `dispatching message_id=${ev.message_id} root_id=${ev.root_id ?? "·"} thread_id=${ev.thread_id ?? "·"}`,
+      const dispatch = this.inboundTail.then(async () => {
+        let resolved = ev;
+        if (!ev.thread_id) {
+          try {
+            const api = channel.rawClient.im.v1.message as unknown as ThreadMessageApi;
+            const response = await api.get({ path: { message_id: ev.message_id } });
+            const item = response.data?.items?.[0];
+            if (item) resolved = applyFetchedMessageRelation(ev, item);
+          } catch (error) {
+            log(
+              `message relation lookup failed for ${ev.message_id}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+        if (this.closed) return;
+        log(
+          `dispatching message_id=${resolved.message_id} root_id=${resolved.root_id ?? "·"} thread_id=${resolved.thread_id ?? "·"}`,
+        );
+        this.queue.push(resolved);
+      });
+      this.inboundTail = dispatch.catch((error: unknown) =>
+        log(`message dispatch failed: ${error instanceof Error ? error.message : String(error)}`),
       );
-      this.queue.push(ev);
     });
     channel.on("reconnecting", () => log("WS reconnecting…"));
     channel.on("reconnected", () => {

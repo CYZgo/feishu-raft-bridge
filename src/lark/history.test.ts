@@ -250,6 +250,93 @@ describe("fetchThreadMessagesBefore", () => {
     ]);
     expect(get).toHaveBeenNthCalledWith(3, { path: { message_id: "om_forward" } });
   });
+
+  it("groups merge-forward messages by topic before sorting within each topic", async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce({
+        code: 0,
+        data: { items: [{ message_id: "om_current", thread_id: "omt_current" }] },
+      })
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          items: [{ message_id: "om_forward", msg_type: "merge_forward", body: { content: "{}" } }],
+        },
+      })
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          items: [
+            { message_id: "om_forward", msg_type: "merge_forward", body: { content: "{}" } },
+            {
+              message_id: "om_topic_b_root",
+              thread_id: "omt_b",
+              upper_message_id: "om_forward",
+              create_time: "2",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Carol" },
+              body: { content: JSON.stringify({ text: "话题 B" }) },
+            },
+            {
+              message_id: "om_topic_b_reply",
+              thread_id: "omt_b",
+              root_id: "om_topic_b_root",
+              upper_message_id: "om_forward",
+              create_time: "3",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Dave" },
+              body: { content: JSON.stringify({ text: "B 的较早回复" }) },
+            },
+            {
+              message_id: "om_topic_a_reply",
+              thread_id: "omt_a",
+              root_id: "om_topic_a_root",
+              upper_message_id: "om_forward",
+              create_time: "4",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Bob" },
+              body: { content: JSON.stringify({ text: "A 的较晚回复" }) },
+            },
+            {
+              message_id: "om_topic_a_root",
+              thread_id: "omt_a",
+              upper_message_id: "om_forward",
+              create_time: "1",
+              msg_type: "text",
+              sender: { sender_type: "user", sender_name: "Alice" },
+              body: { content: JSON.stringify({ text: "话题 A" }) },
+            },
+          ],
+        },
+      });
+    const list = vi.fn(async () => ({
+      code: 0,
+      data: {
+        has_more: false,
+        items: [{ message_id: "om_current", msg_type: "text", body: { content: "{}" } }],
+      },
+    }));
+    const api = { get, list } as unknown as ThreadMessageApi;
+
+    const messages = await fetchThreadMessagesBefore(
+      api,
+      "om_current",
+      "om_current",
+      { attempts: 1 },
+      "om_forward",
+    );
+
+    expect(messages[0]?.text).toBe([
+      "[合并转发]",
+      "【话题 1】",
+      "- Alice：话题 A",
+      "  - Bob：A 的较晚回复",
+      "【话题 2】",
+      "- Carol：话题 B",
+      "  - Dave：B 的较早回复",
+    ].join("\n"));
+  });
 });
 
 describe("renderHistoricalMessage", () => {

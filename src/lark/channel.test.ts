@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { channelMsgToLarkEvent, resolveStaleMs, shouldRebuildChannel } from "./channel.js";
+import {
+  applyFetchedMessageRelation,
+  channelMsgToLarkEvent,
+  resolveStaleMs,
+  shouldRebuildChannel,
+} from "./channel.js";
 import { parseMessage } from "./message.js";
 
 describe("channelMsgToLarkEvent", () => {
@@ -84,6 +89,35 @@ describe("channelMsgToLarkEvent", () => {
 
     expect(parseMessage(event!).text).toBe("回答下");
     expect(parseMessage(event!).resources).toEqual([{ type: "image", fileKey: "img-1" }]);
+  });
+});
+
+describe("applyFetchedMessageRelation", () => {
+  const event = {
+    message_id: "om_reply",
+    chat_id: "oc_chat",
+    chat_type: "group",
+    sender_id: "ou_user",
+    content: JSON.stringify({ text: "hello" }),
+    create_time: "1",
+  };
+
+  it("restores topic metadata omitted from the WebSocket event", () => {
+    expect(applyFetchedMessageRelation(event, {
+      thread_id: "omt_topic",
+      root_id: "om_root",
+    })).toMatchObject({
+      thread_id: "omt_topic",
+      root_id: "om_root",
+      quoted_message_id: undefined,
+    });
+  });
+
+  it("keeps a top-level quote as quote context", () => {
+    const resolved = applyFetchedMessageRelation(event, { root_id: "om_quoted" });
+    expect(resolved.quoted_message_id).toBe("om_quoted");
+    expect(resolved.thread_id).toBeUndefined();
+    expect(resolved.root_id).toBeUndefined();
   });
 });
 

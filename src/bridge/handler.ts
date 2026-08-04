@@ -343,12 +343,17 @@ export class BridgeHandler {
       }
 
       if (!existing) {
+        const historyContextMessageId =
+          quotedMessageId ??
+          (pending.threadId?.startsWith("omt_") && rootId !== pending.messageId
+            ? rootId
+            : undefined);
         const history =
           !pending.isTopLevel || quotedMessageId
             ? await this.deps.client.listThreadMessagesBefore(
                 pending.threadId?.startsWith("omt_") ? pending.threadId : rootId,
                 pending.messageId,
-                quotedMessageId,
+                historyContextMessageId,
               )
             : [];
         await this.prepareMedia(pending, history, this.deps.raftChannel);

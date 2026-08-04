@@ -99,6 +99,27 @@ export function parseAttachmentId(output: string): string {
   throw new Error(`Raft attachment upload returned no attachment ID: ${output.slice(0, 500)}`);
 }
 
+export function buildSendArgs(
+  target: string,
+  attachmentIds: readonly string[] = [],
+  sendDraft = false,
+): string[] {
+  const args = ["message", "send"];
+  if (sendDraft) args.push("--send-draft");
+  args.push("--target", target);
+  for (const attachmentId of attachmentIds) args.push("--attachment-id", attachmentId);
+  return args;
+}
+
+export function isFreshnessHold(output: string): boolean {
+  const normalized = output.toLowerCase();
+  return (
+    normalized.includes("freshness hold") ||
+    (normalized.includes("saved as a draft") &&
+      normalized.includes("review this target's synced context"))
+  );
+}
+
 export class RaftClient {
   private readonly opts: Required<RaftClientOptions>;
   private commandTail: Promise<void> = Promise.resolve();
@@ -145,19 +166,17 @@ export class RaftClient {
     attachmentIds: readonly string[] = [],
   ): Promise<RaftSendResult> {
     return this.enqueue(async () => {
-      const args = ["message", "send", "--json", "--target", target];
-      for (const attachmentId of attachmentIds) args.push("--attachment-id", attachmentId);
-      let result = await this.run(args, body);
+      let result = await this.run(buildSendArgs(target, attachmentIds), body);
       let combined = `${result.stdout}\n${result.stderr}`;
-      if (combined.includes("Freshness hold")) {
+      if (isFreshnessHold(combined)) {
         const checked = await this.run(["message", "check"]);
         this.ensureSuccess(checked, "message check during freshness recovery");
         this.deferredInbox.push(...parseInbox(checked.stdout));
-        result = await this.run(["message", "send", "--json", "--send-draft", "--target", target]);
+        result = await this.run(buildSendArgs(target, [], true));
         combined = `${result.stdout}\n${result.stderr}`;
       }
       this.ensureSuccess(result, `message send to ${target}`);
-      if (combined.includes("Freshness hold")) {
+      if (isFreshnessHold(combined)) {
         throw new Error(`Raft freshness hold remained after re-checking ${target}`);
       }
       return { messageId: parseSendMessageId(result.stdout) };

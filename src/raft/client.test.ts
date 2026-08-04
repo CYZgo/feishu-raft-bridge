@@ -1,5 +1,47 @@
 import { describe, expect, it } from "vitest";
-import { parseAttachmentId, parseInbox, parseSendMessageId } from "./client.js";
+import {
+  buildSendArgs,
+  isFreshnessHold,
+  parseAttachmentId,
+  parseInbox,
+  parseSendMessageId,
+} from "./client.js";
+
+describe("buildSendArgs", () => {
+  it("uses the options supported by Raft CLI 0.0.17", () => {
+    expect(buildSendArgs("#bridge-tasks", ["attachment-1", "attachment-2"])).toEqual([
+      "message",
+      "send",
+      "--target",
+      "#bridge-tasks",
+      "--attachment-id",
+      "attachment-1",
+      "--attachment-id",
+      "attachment-2",
+    ]);
+    expect(buildSendArgs("#bridge-tasks", [], true)).toEqual([
+      "message",
+      "send",
+      "--send-draft",
+      "--target",
+      "#bridge-tasks",
+    ]);
+  });
+});
+
+describe("isFreshnessHold", () => {
+  it("recognizes legacy and Raft CLI 0.0.17 draft receipts", () => {
+    expect(isFreshnessHold("Freshness hold: check new messages before sending")).toBe(true);
+    expect(
+      isFreshnessHold(
+        "Your message has been saved as a draft. Review this target's synced context before sending.",
+      ),
+    ).toBe(true);
+    expect(isFreshnessHold("Message sent. Message ID: abcdefab-1234-1234-1234-123456789abc")).toBe(
+      false,
+    );
+  });
+});
 
 describe("parseInbox", () => {
   it("parses multiple messages and multiline bodies", () => {

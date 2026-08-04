@@ -215,49 +215,78 @@ async function expandMergeForward(
   counters: Map<string, number>,
 ): Promise<{ text: string; resources: LarkMessageResource[] }> {
   const allItems = await getMessageItems(api, containerMessageId);
-  const items = allItems.slice(0, MAX_MERGE_FORWARD_ITEMS);
+  const items = allItems
+    .slice(0, MAX_MERGE_FORWARD_ITEMS)
+    .filter((item) => item.message_id !== containerMessageId || item.upper_message_id);
+  const byCreateTime = (a: RawThreadMessage, b: RawThreadMessage): number =>
+    Number(a.create_time ?? 0) - Number(b.create_time ?? 0);
   const children = new Map<string, RawThreadMessage[]>();
   for (const item of items) {
-    if (item.message_id === containerMessageId && !item.upper_message_id) continue;
     const parentId = item.upper_message_id ?? containerMessageId;
     const siblings = children.get(parentId) ?? [];
     siblings.push(item);
     children.set(parentId, siblings);
   }
   for (const siblings of children.values()) {
-    siblings.sort(
-      (a, b) => Number(a.create_time ?? 0) - Number(b.create_time ?? 0),
-    );
+    siblings.sort(byCreateTime);
   }
 
   const lines: string[] = [];
   const resources: LarkMessageResource[] = [];
   const visited = new Set<string>();
+  const renderItem = (item: RawThreadMessage, depth: number): string | undefined => {
+    const itemId = item.message_id ?? `unknown-${visited.size}`;
+    if (visited.has(itemId)) return undefined;
+    visited.add(itemId);
+    const sender = senderLabel(item, aliases, counters);
+    const indent = "  ".repeat(depth);
+    const messageType = item.msg_type ?? "unknown";
+    if (messageType === "merge_forward") {
+      lines.push(`${indent}- ${sender}：[合并转发]`);
+    } else {
+      const text = renderHistoricalMessage(
+        messageType,
+        item.body?.content ?? "",
+        item.deleted,
+      );
+      const [firstLine, ...rest] = text.split("\n");
+      lines.push(`${indent}- ${sender}：${firstLine ?? "[空消息]"}`);
+      lines.push(...rest.map((line) => `${indent}  ${line}`));
+      resources.push(...extractMessageResources(messageType, item.body?.content ?? ""));
+    }
+    return itemId;
+  };
+
   const renderChildren = (parentId: string, depth: number): void => {
     for (const item of children.get(parentId) ?? []) {
-      const itemId = item.message_id ?? `unknown-${visited.size}`;
-      if (visited.has(itemId)) continue;
-      visited.add(itemId);
-      const sender = senderLabel(item, aliases, counters);
-      const indent = "  ".repeat(depth);
-      const messageType = item.msg_type ?? "unknown";
-      if (messageType === "merge_forward") {
-        lines.push(`${indent}- ${sender}：[合并转发]`);
-      } else {
-        const text = renderHistoricalMessage(
-          messageType,
-          item.body?.content ?? "",
-          item.deleted,
-        );
-        const [firstLine, ...rest] = text.split("\n");
-        lines.push(`${indent}- ${sender}：${firstLine ?? "[空消息]"}`);
-        lines.push(...rest.map((line) => `${indent}  ${line}`));
-        resources.push(...extractMessageResources(messageType, item.body?.content ?? ""));
-      }
-      renderChildren(itemId, depth + 1);
+      const itemId = renderItem(item, depth);
+      if (itemId) renderChildren(itemId, depth + 1);
     }
   };
-  renderChildren(containerMessageId, 0);
+
+  const threadGroups = new Map<string, RawThreadMessage[]>();
+  for (const item of items) {
+    if (!item.thread_id) continue;
+    const group = threadGroups.get(item.thread_id) ?? [];
+    group.push(item);
+    threadGroups.set(item.thread_id, group);
+  }
+  if (threadGroups.size > 1) {
+    const orderedGroups = [...threadGroups.values()]
+      .map((group) => group.sort(byCreateTime))
+      .sort((a, b) => byCreateTime(a[0]!, b[0]!));
+    orderedGroups.forEach((group, index) => {
+      lines.push(`【话题 ${index + 1}】`);
+      for (const item of group) renderItem(item, item.root_id ? 1 : 0);
+    });
+    const ungrouped = items.filter((item) => !item.thread_id).sort(byCreateTime);
+    if (ungrouped.length > 0) {
+      lines.push("【其他消息】");
+      for (const item of ungrouped) renderItem(item, 0);
+    }
+  } else {
+    renderChildren(containerMessageId, 0);
+  }
 
   if (lines.length === 0) return { text: "[合并转发消息]", resources: [] };
   if (allItems.length > MAX_MERGE_FORWARD_ITEMS) lines.push("...（其余消息已截断）");
@@ -305,15 +334,15 @@ export async function fetchThreadMessagesBefore(
     const messages = await listAllThreadMessages(api, threadId);
     const currentIndex = messages.findIndex((item) => item.message_id === beforeMessageId);
     if (currentIndex >= 0) {
+      const before = messages.slice(0, currentIndex);
       const inferredQuote =
         quotedMessageId ??
         (resolved.current?.root_id && resolved.current.root_id === resolved.current.parent_id
           ? resolved.current.root_id
           : undefined);
-      const quoted = inferredQuote ? await getMessage(api, inferredQuote) : undefined;
-      const before = messages.slice(0, currentIndex);
-      if (quoted?.message_id && !before.some((item) => item.message_id === quoted.message_id)) {
-        before.unshift(quoted);
+      if (inferredQuote && !before.some((item) => item.message_id === inferredQuote)) {
+        const context = await getMessage(api, inferredQuote);
+        if (context?.message_id) before.unshift(context);
       }
       const aliases = new Map<string, string>();
       const counters = new Map<string, number>();

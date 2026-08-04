@@ -209,7 +209,7 @@ describe("BridgeHandler", () => {
     expect(historyRequests).toEqual([{
       threadOrRootId: "omt_existing_topic",
       beforeMessageId: "om_first_mention",
-      quotedMessageId: undefined,
+      quotedMessageId: "om_plain_root",
     }]);
     expect(sent).toHaveLength(1);
     expect(sent[0]?.target).toBe(RAFT_CHANNEL);
