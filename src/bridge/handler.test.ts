@@ -333,7 +333,7 @@ describe("BridgeHandler", () => {
     expect(sent).toHaveLength(1);
   });
 
-  it("silently appends unmentioned messages to a followed topic", async () => {
+  it("routes a reply after an unmentioned follow-up to a new card", async () => {
     await handler.handleFeishuEvent(event());
     await handler.handleFeishuEvent(event({
       message_id: "om_plain",
@@ -349,8 +349,37 @@ describe("BridgeHandler", () => {
       body: "[飞书话题消息 · Alice]\n普通讨论 ＠同事",
       attachmentIds: [],
     });
-    expect(cardStarts).toHaveLength(1);
+    expect(cardStarts).toEqual([
+      { replyToMessageId: "om_root", replyInThread: true },
+      { replyToMessageId: "om_plain", replyInThread: true },
+    ]);
+    expect(patches.at(-1)).toEqual({
+      messageId: "om_card_2",
+      content: {
+        status: "working",
+        text: "已同步到 Raft；如有处理结果，将在此卡片更新。",
+      },
+    });
+    expect(store.getMappingByFeishuRoot("om_root")).toMatchObject({
+      feishuMessageId: "om_plain",
+      feishuCardMessageId: "om_card_2",
+      responseText: "",
+      status: "running",
+    });
     expect(sent.at(-1)?.body).not.toContain(TARGET_AGENT);
+
+    await handler.handleRaftMessage({
+      target: "#bridge-tasks:12345678",
+      messageId: "raft_background_reply",
+      time: "2026-07-29 20:00:00",
+      type: "agent",
+      sender: "worker-agent",
+      body: "结合补充后的回答",
+    });
+    expect(patches.at(-1)).toEqual({
+      messageId: "om_card_2",
+      content: { status: "reply", text: "结合补充后的回答" },
+    });
   });
 
   it("stops silent following and reopens it on the next explicit mention", async () => {

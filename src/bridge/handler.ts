@@ -323,7 +323,7 @@ export class BridgeHandler {
     }
 
     let cardMessageId = pending.cardMessageId;
-    if (mode === "request" && !cardMessageId) {
+    if (!cardMessageId && (mode === "request" || existing)) {
       try {
         cardMessageId = await this.deps.cardRenderer.start(pending.messageId, { replyInThread: true });
         await this.deps.stateStore.setPendingFeishuCard(pending.messageId, cardMessageId);
@@ -394,23 +394,22 @@ export class BridgeHandler {
       const updated: BridgeMapping = {
         ...existing,
         feishuMessageId: pending.messageId,
+        feishuCardMessageId: cardMessageId,
         feishuSenderOpenId: pending.senderOpenId,
         following: true,
+        status: "running",
+        responseText: "",
         lastActiveAt: Date.now(),
         lastError: undefined,
-        ...(mode === "request"
-          ? {
-              feishuCardMessageId: cardMessageId,
-              status: "running" as const,
-              responseText: "",
-            }
-          : {}),
       };
       await this.deps.stateStore.completeFeishu(pending.messageId, updated);
-      if (mode === "request" && cardMessageId) {
+      if (cardMessageId) {
         await this.safePatch(cardMessageId, {
           status: "working",
-          text: "已收到新的飞书补充，等待处理结果...",
+          text:
+            mode === "background"
+              ? "已同步到 Raft；如有处理结果，将在此卡片更新。"
+              : "已收到新的飞书补充，等待处理结果...",
         });
       }
     } catch (error) {
